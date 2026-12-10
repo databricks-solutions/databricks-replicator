@@ -508,6 +508,17 @@ class TagPolicyConfig(BaseModel):
         default=None,
         description="List of tag policy keys to replicate. If not provided, all tag policies on the source will be replicated",
     )
+    overwrite_tag_policies: Optional[bool] = Field(
+        default=False,
+        description=(
+            "Default false: create missing tag policies; on existing ones only add "
+            "source values missing on target (never remove) and set the description "
+            "only when the target's is empty. true: replace the target's description "
+            "and allowed values with the source's, except that a target-only value "
+            "currently assigned to a catalog, schema, table, volume or column is kept. "
+            "If assignments cannot be read, no value is removed and a warning is recorded."
+        ),
+    )
 
 
 class EnvironmentConfig(BaseModel):
