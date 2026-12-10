@@ -327,13 +327,20 @@ class TestDbOpsSchemaRead:
             ),
         )
         ops = DatabricksOperations(spark=None, workspace_client=wc)
-        assert ops.get_schema_predictive_optimization("`cat`.`s`") == {
+        assert ops.get_schema_predictive_optimization("cat", "s") == {
             "table_type": None,
             "effective_flag": "ENABLE",
             "inherited_from_name": "cat",
             "inherited_from_type": "CATALOG",
         }
         wc.schemas.get.assert_called_once_with("cat.s")
+
+    def test_dotted_schema_name_is_passed_as_given(self):
+        wc = MagicMock(name="workspace_client")
+        wc.schemas.get.return_value = SchemaInfo()
+        ops = DatabricksOperations(spark=None, workspace_client=wc)
+        ops.get_schema_predictive_optimization("cat", "my.s")
+        wc.schemas.get.assert_called_once_with("cat.my.s")
 
     def test_disable_set_directly(self):
         wc = MagicMock(name="workspace_client")
@@ -343,7 +350,7 @@ class TestDbOpsSchemaRead:
             ),
         )
         ops = DatabricksOperations(spark=None, workspace_client=wc)
-        result = ops.get_schema_predictive_optimization("cat.s")
+        result = ops.get_schema_predictive_optimization("cat", "s")
         assert result["effective_flag"] == "DISABLE"
         assert result["inherited_from_name"] is None
 
@@ -351,10 +358,12 @@ class TestDbOpsSchemaRead:
         wc = MagicMock(name="workspace_client")
         wc.schemas.get.return_value = SchemaInfo()
         ops = DatabricksOperations(spark=None, workspace_client=wc)
-        assert ops.get_schema_predictive_optimization("cat.s")["effective_flag"] is None
+        assert (
+            ops.get_schema_predictive_optimization("cat", "s")["effective_flag"] is None
+        )
 
     def test_requires_workspace_client(self):
         with pytest.raises(ValueError):
             DatabricksOperations(
                 spark=None, workspace_client=None
-            ).get_schema_predictive_optimization("cat.s")
+            ).get_schema_predictive_optimization("cat", "s")

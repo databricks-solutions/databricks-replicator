@@ -11,6 +11,7 @@ from data_replication.providers.replication_provider import ReplicationProvider
 from data_replication.sql_utils import (
     _tokenize,
     has_cluster_by_auto,
+    parse_clustering_column,
     rewrite_cluster_by_auto,
     strip_inline_masks_and_row_filters,
     strip_unreplayable_tblproperties,
@@ -261,6 +262,31 @@ TBLPROPERTIES (
         )
         assert out == "CREATE TABLE t (a INT) CLUSTER BY (`a``b`)"
 
+    def test_rewrite_quotes_dotted_column_name_as_one_part(self):
+        out = rewrite_cluster_by_auto(
+            "CREATE TABLE t (a INT) CLUSTER BY AUTO", [["my.col"]]
+        )
+        assert out == "CREATE TABLE t (a INT) CLUSTER BY (`my.col`)"
+
     def test_rewrite_is_noop_without_clause(self):
         ddl = "CREATE TABLE t (a INT) CLUSTER BY (a)"
         assert rewrite_cluster_by_auto(ddl, [["x"]]) == ddl
+
+
+class TestParseClusteringColumn:
+    """DESCRIBE DETAIL clusteringColumns entries are strings: nested fields are
+    dot-joined and names containing dots are backticked."""
+
+    @pytest.mark.parametrize(
+        "entry, parts",
+        [
+            ("a", ["a"]),
+            ("addr.city", ["addr", "city"]),
+            ("`my.col`", ["my.col"]),
+            ("`a``b`.c", ["a`b", "c"]),
+            ("addr.`x.y`", ["addr", "x.y"]),
+            ("`addr`.`city`", ["addr", "city"]),
+        ],
+    )
+    def test_splits_on_dots_outside_backticks(self, entry, parts):
+        assert parse_clustering_column(entry) == parts

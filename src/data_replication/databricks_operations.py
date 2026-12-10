@@ -640,7 +640,9 @@ class DatabricksOperations:
             **self._effective_po_fields(table.effective_predictive_optimization_flag),
         }
 
-    def get_schema_predictive_optimization(self, schema_name: str) -> dict:
+    def get_schema_predictive_optimization(
+        self, catalog_name: str, schema_name: str
+    ) -> dict:
         """
         Read a schema's effective predictive optimization (PO) flag.
 
@@ -648,8 +650,14 @@ class DatabricksOperations:
         PO flag from the schema (and the schema from the catalog). Same shape as
         get_table_predictive_optimization, with table_type None.
 
+        The SDK takes the plain dotted full name (backticks are rejected), so the
+        names are passed through unchanged. A schema name that itself contains a
+        dot cannot be expressed in that form; the SDK call then fails and the
+        caller treats the flag as unreadable.
+
         Args:
-            schema_name: Full schema name (catalog.schema)
+            catalog_name: Catalog name, unquoted
+            schema_name: Schema name, unquoted
         Returns:
             Dictionary with keys table_type (always None), effective_flag,
             inherited_from_name and inherited_from_type.
@@ -658,7 +666,7 @@ class DatabricksOperations:
             raise ValueError(
                 "A WorkspaceClient is required to read predictive optimization"
             )
-        schema = self.workspace_client.schemas.get(schema_name.replace("`", ""))
+        schema = self.workspace_client.schemas.get(f"{catalog_name}.{schema_name}")
         return {
             "table_type": None,
             **self._effective_po_fields(schema.effective_predictive_optimization_flag),

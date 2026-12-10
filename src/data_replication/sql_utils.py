@@ -16,6 +16,8 @@ comments are never rewritten:
 * ``has_cluster_by_auto`` / ``rewrite_cluster_by_auto``: detect the
   ``CLUSTER BY AUTO`` clause and replace it with explicit clustering columns
   (or drop it) when the target cannot run automatic liquid clustering.
+* ``parse_clustering_column``: split a DESCRIBE DETAIL clusteringColumns entry
+  (``addr.city``, ``` `my.col` ```) into name parts.
 
 It also holds the quoting helpers used when generating SQL:
 
@@ -488,6 +490,31 @@ def rewrite_cluster_by_auto(ddl: str, columns: Sequence[Sequence[str]]) -> str:
         pos = end
     out.append(_join(tokens[pos:]))
     return "".join(out)
+
+
+def parse_clustering_column(entry: str) -> List[str]:
+    """
+    Split one ``DESCRIBE DETAIL`` clusteringColumns entry into name parts.
+
+    Entries are strings: nested fields are dot-joined (``addr.city``) and a part
+    that contains a dot is backticked (``` `my.col` ```). Dots outside backticks
+    separate parts; backticks are removed (doubled backticks unescaped). The
+    tokenizer is used so a backticked dot is never a separator.
+
+    Raises:
+        ValueError: when an entry has an empty part (for example ``a..b``).
+    """
+    parts: List[str] = [""]
+    for t in _tokenize(entry):
+        if t.kind == "punct" and t.text == ".":
+            parts.append("")
+        elif t.kind == "ident":
+            parts[-1] += _ident_value(t)
+        else:
+            parts[-1] += t.text
+    if any(not part for part in parts):
+        raise ValueError(f"Invalid clustering column name: {entry!r}")
+    return parts
 
 
 # ---------------------------------------------------------------------------
