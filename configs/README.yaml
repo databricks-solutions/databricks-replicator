@@ -338,6 +338,28 @@ concurrency:
   parallel_table_filter: 8
   # Optional: timeout for each thread. default is 1800.
   timeout_seconds: 1800
+  # Optional: dispatch tables largest-first by DESCRIBE DETAIL sizeInBytes (unknown sizes last). default is false.
+  largest_first: false
+  # Optional: weighted admission by size bucket. Each table takes `weight` of max_workers slots and at most `max_concurrent` tables per bucket run at once. default is none (no admission limits). Example:
+  # size_buckets:
+  #   # max_bytes is inclusive; only the last bucket may omit it (catch-all); weight must not exceed max_workers
+  #   - name: "S"
+  #     max_bytes: 1073741824     # up to 1 GiB
+  #     weight: 1
+  #   - name: "M"
+  #     max_bytes: 107374182400   # up to 100 GiB
+  #     weight: 2
+  #   - name: "L"
+  #     max_bytes: 1099511627776  # up to 1 TiB
+  #     weight: 3
+  #     max_concurrent: 4
+  #   - name: "XL"                # above 1 TiB
+  #     weight: 4
+  #     max_concurrent: 1
+  # Optional: never run the size probe (no DESCRIBE DETAIL). Turns off largest_first and size_buckets. default is false.
+  skip_size_probe: false
+  # Optional: total deadline in seconds for the size probe (DESCRIBE DETAIL per table). Tables not probed in time are treated as unknown size. default is 300.
+  size_probe_timeout_seconds: 300
 
 # Optional: Retry settings at replication group level
 retry:

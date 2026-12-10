@@ -8,11 +8,12 @@ provider types like backup, replication, and reconciliation.
 import random
 import re
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from databricks.connect import DatabricksSession
 from databricks.sdk import WorkspaceClient
@@ -35,6 +36,7 @@ from data_replication.utils import (
 from ..audit.audit_logger import AuditLogger
 from ..audit.logger import DataReplicationLogger
 from ..config.models import (
+    ConcurrencyConfig,
     DatabricksConnectConfig,
     RetryConfig,
     RunResult,
@@ -60,6 +62,8 @@ from ..exceptions import (
     ReplicationError,
     SparkSessionError,
 )
+from ..size_probe import classify_size, probe_table_sizes, ref_display_name
+from ..table_scheduler import Task, iter_completed, order_largest_first
 
 
 class BaseProvider(ABC):
@@ -722,6 +726,115 @@ class BaseProvider(ABC):
             results.extend(result)
         return results, schema_table_list, schema_volume_list
 
+    def _size_aware_enabled(self, concurrency: ConcurrencyConfig) -> bool:
+        """Size-aware scheduling runs only when an option asks for it and the probe is not skipped."""
+        if not (concurrency.largest_first or concurrency.size_buckets):
+            return False
+        if concurrency.skip_size_probe:
+            self.logger.info(
+                "Size-aware scheduling disabled: skip_size_probe is set; dispatching in listed order"
+            )
+            return False
+        return True
+
+    def _schedule_table_tasks(
+        self,
+        entries: List[Tuple[str, str, Callable[..., Any], tuple]],
+        concurrency: ConcurrencyConfig,
+    ) -> Iterator[Tuple[Task, Future]]:
+        """
+        Run per-table work and yield (Task, Future) as each completes.
+
+        Args:
+            entries: (schema_name, table_name, fn, args) per table, in listed order
+            concurrency: concurrency config that governs the dispatch
+
+        With size-aware scheduling off, every table is a weight-1 task run in
+        listed order on a pool of concurrency.max_workers threads. With it on,
+        tables are ordered largest-first (largest_first) and/or admitted by size
+        bucket weight and per-bucket caps (size_buckets). Sizes come from one
+        DESCRIBE DETAIL probe per table, bounded by size_probe_timeout_seconds;
+        unknown sizes go last at weight 1.
+        """
+        tasks = [
+            Task(key=(schema_name, table_name), fn=fn, args=args)
+            for schema_name, table_name, fn, args in entries
+        ]
+        if not self._size_aware_enabled(concurrency):
+            return iter_completed(tasks, max_workers=concurrency.max_workers)
+
+        # Refs are (catalog, schema, table) tuples so dotted names stay unambiguous.
+        refs = {
+            task.key: (self.catalog_name, task.key[0], task.key[1]) for task in tasks
+        }
+        sizes = probe_table_sizes(
+            self.db_ops.spark,
+            list(refs.values()),
+            max_workers=concurrency.max_workers,
+            logger=self.logger,
+            timeout_seconds=concurrency.size_probe_timeout_seconds,
+        )
+
+        def size_of(task: Task) -> Optional[int]:
+            info = sizes.get(refs[task.key])
+            return info.size_bytes if info and info.ok else None
+
+        if concurrency.largest_first:
+            tasks = order_largest_first(tasks, size_of)
+
+        buckets = concurrency.size_buckets or []
+        if buckets:
+            classified = []
+            clamped: set = set()
+            for task in tasks:
+                bucket = classify_size(size_of(task), buckets)
+                weight = bucket.weight if bucket else 1
+                if weight > concurrency.max_workers:
+                    # Config validation covers this, but a merged config can skip it.
+                    clamped.add(bucket.name)
+                    weight = concurrency.max_workers
+                classified.append(
+                    replace(
+                        task,
+                        weight=weight,
+                        bucket=bucket.name if bucket else None,
+                    )
+                )
+            if clamped:
+                self.logger.warning(
+                    f"size bucket weight above max_workers={concurrency.max_workers} "
+                    f"clamped to max_workers for buckets {sorted(clamped)}"
+                )
+            tasks = classified
+        caps = {b.name: b.max_concurrent for b in buckets if b.max_concurrent}
+
+        self.logger.info(
+            f"size-aware scheduling of {len(tasks)} tables in catalog {self.catalog_name}: "
+            f"{sum(1 for t in tasks if size_of(t) is not None)} sized, "
+            f"largest_first={concurrency.largest_first}, "
+            f"buckets={[b.name for b in buckets] or None}"
+        )
+        admitted = {"n": 0}
+        total = len(tasks)
+
+        def on_admit(task: Task, used_weight: int, bucket_running: dict) -> None:
+            admitted["n"] += 1
+            size = size_of(task)
+            self.logger.debug(
+                f"dispatch {admitted['n']}/{total} {ref_display_name(refs[task.key])} "
+                f"size={size if size is not None else 'unknown'} "
+                f"bucket={task.bucket or '-'} weight={task.weight} "
+                f"running_weight={used_weight}/{concurrency.max_workers} "
+                f"bucket_running={bucket_running}"
+            )
+
+        return iter_completed(
+            tasks,
+            max_workers=concurrency.max_workers,
+            bucket_caps=caps,
+            on_admit=on_admit,
+        )
+
     def _process_schema_tables(
         self,
         schema_table_list: List[dict],
@@ -747,52 +860,51 @@ class BaseProvider(ABC):
             f"Tables: {[f'{item["schema_config"].schema_name}.{item["table_config"].table_name}' for item in schema_table_list]}"
         )
 
-        with ThreadPoolExecutor(max_workers=concurrency.max_workers) as executor:
-            # Submit table processing jobs
-            future_to_table = {
-                executor.submit(
-                    self.process_table, item["schema_config"], item["table_config"]
-                ): (item["schema_config"].schema_name, item["table_config"].table_name)
-                for item in schema_table_list
-            }
+        entries = [
+            (
+                item["schema_config"].schema_name,
+                item["table_config"].table_name,
+                self.process_table,
+                (item["schema_config"], item["table_config"]),
+            )
+            for item in schema_table_list
+        ]
 
-            # Collect table results
-            for future in as_completed(future_to_table):
-                schema_name, table_name = future_to_table[future]
-                try:
-                    result = []
-                    result = future.result(timeout=self.timeout_seconds)
+        # Collect table results in completion order
+        for task, future in self._schedule_table_tasks(entries, concurrency):
+            schema_name, table_name = task.key
+            try:
+                result = []
+                result = future.result(timeout=self.timeout_seconds)
 
-                    results.extend(result)
-                    # Check if any result in the list failed
-                    for single_result in result:
-                        if single_result.status == "failed":
-                            self.logger.error(
-                                f"{single_result.status} to {single_result.operation_type} {single_result.object_type} "
-                                f"{catalog_name}.{schema_name}.{table_name}: "
-                                f"{single_result.error_message}"
-                            )
-                        if single_result.status == "skipped":
-                            self.logger.warning(
-                                f"{single_result.status} {single_result.operation_type} {single_result.object_type} "
-                                f"{catalog_name}.{schema_name}.{table_name}: "
-                                f"{single_result.error_message}"
-                            )
-                except Exception as e:
-                    result = self._handle_exception(
-                        e,
-                        "processing table",
-                        catalog_name,
-                        schema_name,
-                        table_name,
-                        "table",
-                        start_time,
-                    )
-                    results.extend(result)
-                finally:
-                    self.processed_objects.append(f"{schema_name}.{table_name}")
-
-        executor.shutdown(wait=True)
+                results.extend(result)
+                # Check if any result in the list failed
+                for single_result in result:
+                    if single_result.status == "failed":
+                        self.logger.error(
+                            f"{single_result.status} to {single_result.operation_type} {single_result.object_type} "
+                            f"{catalog_name}.{schema_name}.{table_name}: "
+                            f"{single_result.error_message}"
+                        )
+                    if single_result.status == "skipped":
+                        self.logger.warning(
+                            f"{single_result.status} {single_result.operation_type} {single_result.object_type} "
+                            f"{catalog_name}.{schema_name}.{table_name}: "
+                            f"{single_result.error_message}"
+                        )
+            except Exception as e:
+                result = self._handle_exception(
+                    e,
+                    "processing table",
+                    catalog_name,
+                    schema_name,
+                    table_name,
+                    "table",
+                    start_time,
+                )
+                results.extend(result)
+            finally:
+                self.processed_objects.append(f"{schema_name}.{table_name}")
 
         self.logger.info(f"All tables processed in catalog {self.catalog_name}")
         return results
@@ -898,52 +1010,51 @@ class BaseProvider(ABC):
         )
         self.logger.info(f"Tables: {tables}")
 
-        with ThreadPoolExecutor(max_workers=concurrency.max_workers) as executor:
-            # Submit table processing jobs
-            future_to_table = {
-                executor.submit(
-                    self.process_table, schema_config, table_config
-                ): table_config.table_name
-                for table_config in table_configs
-            }
+        entries = [
+            (
+                schema_name,
+                table_config.table_name,
+                self.process_table,
+                (schema_config, table_config),
+            )
+            for table_config in table_configs
+        ]
 
-            # Collect table results
-            for future in as_completed(future_to_table):
-                table_name = future_to_table[future]
-                try:
-                    result = []
-                    result = future.result(timeout=self.timeout_seconds)
+        # Collect table results in completion order
+        for task, future in self._schedule_table_tasks(entries, concurrency):
+            table_name = task.key[1]
+            try:
+                result = []
+                result = future.result(timeout=self.timeout_seconds)
 
-                    results.extend(result)
-                    # Check if any result in the list failed
-                    for single_result in result:
-                        if single_result.status == "failed":
-                            self.logger.error(
-                                f"{single_result.status} to {single_result.operation_type} {single_result.object_type} "
-                                f"{catalog_name}.{schema_name}.{table_name}: "
-                                f"{single_result.error_message}"
-                            )
-                        if single_result.status == "skipped":
-                            self.logger.warning(
-                                f"{single_result.status} {single_result.operation_type} {single_result.object_type} "
-                                f"{catalog_name}.{schema_name}.{table_name}: "
-                                f"{single_result.error_message}"
-                            )
-                except Exception as e:
-                    result = self._handle_exception(
-                        e,
-                        "processing table",
-                        catalog_name,
-                        schema_name,
-                        table_name,
-                        "table",
-                        start_time,
-                    )
-                    results.extend(result)
-                finally:
-                    self.processed_objects.append(f"{schema_name}.{table_name}")
-
-        executor.shutdown(wait=True)
+                results.extend(result)
+                # Check if any result in the list failed
+                for single_result in result:
+                    if single_result.status == "failed":
+                        self.logger.error(
+                            f"{single_result.status} to {single_result.operation_type} {single_result.object_type} "
+                            f"{catalog_name}.{schema_name}.{table_name}: "
+                            f"{single_result.error_message}"
+                        )
+                    if single_result.status == "skipped":
+                        self.logger.warning(
+                            f"{single_result.status} {single_result.operation_type} {single_result.object_type} "
+                            f"{catalog_name}.{schema_name}.{table_name}: "
+                            f"{single_result.error_message}"
+                        )
+            except Exception as e:
+                result = self._handle_exception(
+                    e,
+                    "processing table",
+                    catalog_name,
+                    schema_name,
+                    table_name,
+                    "table",
+                    start_time,
+                )
+                results.extend(result)
+            finally:
+                self.processed_objects.append(f"{schema_name}.{table_name}")
 
         self.logger.info(
             f"All tables processed in schema {self.catalog_name}.{schema_name}"

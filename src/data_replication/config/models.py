@@ -52,6 +52,24 @@ class AuthType(str, Enum):
     OAUTH = "oauth"
 
 
+class SizeBucketConfig(BaseModel):
+    """One size bucket for weighted table admission (size-aware scheduling).
+
+    Buckets are listed smallest first. A table falls in the first bucket whose
+    ``max_bytes`` is >= its ``sizeInBytes``. Only the last bucket may omit
+    ``max_bytes`` (catch-all).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=32)
+    max_bytes: Optional[int] = Field(default=None, ge=1)
+    # Worker slots a table in this bucket occupies while it runs.
+    weight: int = Field(default=1, ge=1, le=64)
+    # Maximum tables from this bucket running at once (None = limited only by weight).
+    max_concurrent: Optional[int] = Field(default=None, ge=1, le=64)
+
+
 class ConcurrencyConfig(BaseModel):
     """Configuration for concurrency settings."""
 
@@ -61,6 +79,36 @@ class ConcurrencyConfig(BaseModel):
     max_workers: int = Field(default=8, ge=1, le=64)
     parallel_table_filter: int = Field(default=8, ge=1, le=64)
     timeout_seconds: int = Field(default=1800, ge=60)
+    # Size-aware scheduling (requires DESCRIBE DETAIL per table unless skip_size_probe).
+    # largest_first: dispatch tables by sizeInBytes, largest first (LPT). Unknown sizes last.
+    largest_first: bool = Field(default=False)
+    # Weighted admission: tables occupy `weight` of max_workers slots, optional per-bucket caps.
+    size_buckets: Optional[List[SizeBucketConfig]] = Field(default=None, min_length=1)
+    # Never run the size probe; size-aware ordering and bucket admission are disabled.
+    skip_size_probe: bool = Field(default=False)
+    # Total deadline for the size probe. Tables not probed by then are treated as unknown size.
+    size_probe_timeout_seconds: int = Field(default=300, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_size_buckets(self):
+        buckets = self.size_buckets or []
+        names = [b.name for b in buckets]
+        if len(set(names)) != len(names):
+            raise ValueError("size_buckets names must be unique")
+        for b in buckets:
+            if b.weight > self.max_workers:
+                raise ValueError(
+                    f"size_buckets bucket '{b.name}' weight {b.weight} exceeds max_workers {self.max_workers}"
+                )
+        for i, b in enumerate(buckets):
+            if b.max_bytes is None and i != len(buckets) - 1:
+                raise ValueError("only the last size_buckets entry may omit max_bytes")
+        bounded = [b.max_bytes for b in buckets if b.max_bytes is not None]
+        if any(later <= earlier for earlier, later in zip(bounded, bounded[1:])):
+            raise ValueError(
+                "size_buckets max_bytes must increase from one bucket to the next"
+            )
+        return self
 
 
 class RetryConfig(BaseModel):

@@ -8,6 +8,7 @@ spark / DatabricksOperations / WorkspaceClient.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from unittest.mock import MagicMock
@@ -29,6 +30,7 @@ from data_replication.config.models import (
     RetryConfig,
     RunResult,
     SchemaConfig,
+    SizeBucketConfig,
     TableConfig,
     TableType,
     TargetCatalogConfig,
@@ -1418,3 +1420,218 @@ class TestUcReplicateSchema:
         assert r.status == "failed"
         assert "quota" in r.error_message
         assert r.details == {"source_schema": "src.s", "target_schema": "c.s"}
+
+
+# --------------------------------------------------------------------------- #
+# Size-aware dispatch (issue #42): largest-first ordering and weighted buckets
+# --------------------------------------------------------------------------- #
+
+
+def _describe_spark(sizes: dict, fail: set = frozenset()):
+    """Spark stub answering DESCRIBE DETAIL from ``sizes`` (fully-qualified name)."""
+    spark = MagicMock()
+
+    def sql(statement):
+        name = statement[len("DESCRIBE DETAIL ") :].replace("`", "")
+        df = MagicMock()
+        if name in fail:
+            df.collect.side_effect = RuntimeError("no access")
+        else:
+            row = MagicMock()
+            row.asDict.return_value = {
+                "sizeInBytes": sizes[name],
+                "numFiles": 1,
+                "format": "delta",
+            }
+            df.collect.return_value = [row]
+        return df
+
+    spark.sql.side_effect = sql
+    return spark
+
+
+class TestSizeAwareDispatch:
+    def _sized_provider(self, sizes, fail=frozenset(), **concurrency):
+        concurrency.setdefault("max_workers", 1)
+        p = _provider(concurrency=ConcurrencyConfig(**concurrency))
+        p.db_ops.spark = _describe_spark(sizes, fail)
+        return p
+
+    def _schema_items(self, p, names):
+        schema = SchemaConfig(schema_name="s", concurrency=p.catalog_config.concurrency)
+        return schema, [
+            {"schema_config": schema, "table_config": TableConfig(table_name=n)}
+            for n in names
+        ]
+
+    SIZES = {"c.s.small": 10, "c.s.huge": 9000, "c.s.mid": 500, "c.s.big": 4000}
+
+    def test_largest_first_dispatch_order_catalog_path(self):
+        p = self._sized_provider(self.SIZES, largest_first=True)
+        _, items = self._schema_items(p, ["small", "mid", "big", "huge"])
+
+        p._process_schema_tables(items, "c", None)
+
+        assert p.table_calls == ["s.huge", "s.big", "s.mid", "s.small"]
+
+    def test_largest_first_dispatch_order_serial_path(self):
+        p = self._sized_provider(self.SIZES, largest_first=True)
+        schema, _ = self._schema_items(p, [])
+        tables = [TableConfig(table_name=n) for n in ["small", "mid", "big", "huge"]]
+
+        p._process_tables(schema, tables, "c", None)
+
+        assert p.table_calls == ["s.huge", "s.big", "s.mid", "s.small"]
+
+    def test_probe_failure_is_scheduled_last_and_run_completes(self):
+        p = self._sized_provider(self.SIZES, fail={"c.s.huge"}, largest_first=True)
+        _, items = self._schema_items(p, ["small", "huge", "big"])
+
+        results = p._process_schema_tables(items, "c", None)
+
+        assert p.table_calls == ["s.big", "s.small", "s.huge"]
+        assert {r.object_name: r.status for r in results} == {
+            "small": "success",
+            "huge": "success",
+            "big": "success",
+        }
+
+    def test_feature_off_keeps_input_order_and_issues_no_probe(self):
+        p = self._sized_provider(self.SIZES)
+        _, items = self._schema_items(p, ["small", "huge", "mid"])
+
+        p._process_schema_tables(items, "c", None)
+
+        assert p.table_calls == ["s.small", "s.huge", "s.mid"]
+        p.db_ops.spark.sql.assert_not_called()
+
+    def test_skip_size_probe_disables_ordering_and_probe(self):
+        p = self._sized_provider(
+            self.SIZES,
+            largest_first=True,
+            size_buckets=[SizeBucketConfig(name="XL", weight=1, max_concurrent=1)],
+            skip_size_probe=True,
+        )
+        _, items = self._schema_items(p, ["small", "huge", "mid"])
+
+        p._process_schema_tables(items, "c", None)
+
+        assert p.table_calls == ["s.small", "s.huge", "s.mid"]
+        p.db_ops.spark.sql.assert_not_called()
+
+    def test_bucket_cap_limits_concurrent_tables_in_bucket(self):
+        lock = threading.Lock()
+        state = {"now": 0, "peak": 0}
+        p = self._sized_provider(
+            {f"c.s.t{i}": 10_000 + i for i in range(4)},
+            max_workers=4,
+            size_buckets=[
+                SizeBucketConfig(name="S", max_bytes=100, weight=1),
+                SizeBucketConfig(name="XL", weight=2, max_concurrent=1),
+            ],
+        )
+
+        def slow_table(schema_config, table_config):
+            with lock:
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+            time.sleep(0.02)
+            with lock:
+                state["now"] -= 1
+            return [_rr(table_config.table_name, "success", schema_config.schema_name)]
+
+        p.process_table = slow_table
+        _, items = self._schema_items(p, [f"t{i}" for i in range(4)])
+
+        results = p._process_schema_tables(items, "c", None)
+
+        assert len(results) == 4
+        assert state["peak"] == 1
+
+    def test_bucket_assignment_uses_size_thresholds(self, caplog):
+        p = self._sized_provider(
+            {"c.s.a": 50, "c.s.b": 5000},
+            max_workers=4,
+            size_buckets=[
+                SizeBucketConfig(name="S", max_bytes=100, weight=1),
+                SizeBucketConfig(name="XL", weight=2),
+            ],
+        )
+        _, items = self._schema_items(p, ["a", "b"])
+
+        with caplog.at_level(logging.DEBUG, logger="tests.base_provider"):
+            p._process_schema_tables(items, "c", None)
+
+        admit = [m for m in caplog.messages if m.startswith("dispatch ")]
+        assert any("c.s.b" in m and "bucket=XL" in m for m in admit)
+        assert any("c.s.a" in m and "bucket=S" in m for m in admit)
+
+
+class TestSizeAwareDispatchHardening:
+    def test_weight_above_max_workers_after_merge_is_clamped_and_logged_once(
+        self, caplog
+    ):
+        p = _provider(
+            concurrency=ConcurrencyConfig(
+                max_workers=4,
+                size_buckets=[SizeBucketConfig(name="XL", weight=4)],
+            )
+        )
+        schema = SchemaConfig(schema_name="s", concurrency=p.catalog_config.concurrency)
+        # Simulates a merged config that skipped the model validator.
+        p.catalog_config.concurrency.max_workers = 2
+        p.db_ops.spark = _describe_spark({"c.s.a": 5000, "c.s.b": 6000})
+        items = [
+            {"schema_config": schema, "table_config": TableConfig(table_name=n)}
+            for n in ("a", "b")
+        ]
+
+        with caplog.at_level(logging.DEBUG, logger="tests.base_provider"):
+            results = p._process_schema_tables(items, "c", None)
+
+        assert len(results) == 2
+        clamp_logs = [m for m in caplog.messages if "clamped" in m]
+        assert len(clamp_logs) == 1
+        admits = [m for m in caplog.messages if m.startswith("dispatch ")]
+        assert all("weight=2" in m for m in admits)
+
+    def test_dotted_table_names_are_probed_and_sized_per_part(self):
+        p = _provider(
+            concurrency=ConcurrencyConfig(
+                max_workers=1,
+                largest_first=True,
+            )
+        )
+        sizes = {("c", "s", "a.b"): 10, ("c", "s", "x.y"): 9000}
+        spark = MagicMock()
+
+        def sql(statement):
+            parts = tuple(statement[len("DESCRIBE DETAIL ") + 1 : -1].split("`.`"))
+            row = MagicMock()
+            row.asDict.return_value = {
+                "sizeInBytes": sizes[parts],
+                "numFiles": 1,
+                "format": "delta",
+            }
+            df = MagicMock()
+            df.collect.return_value = [row]
+            return df
+
+        spark.sql.side_effect = sql
+        p.db_ops.spark = spark
+        calls = []
+
+        def record(schema_config, table_config):
+            calls.append(table_config.table_name)
+            return [_rr(table_config.table_name, "success", schema_config.schema_name)]
+
+        p.process_table = record
+        schema = SchemaConfig(schema_name="s", concurrency=p.catalog_config.concurrency)
+        items = [
+            {"schema_config": schema, "table_config": TableConfig(table_name=n)}
+            for n in ("a.b", "x.y")
+        ]
+
+        p._process_schema_tables(items, "c", None)
+
+        assert calls == ["x.y", "a.b"]

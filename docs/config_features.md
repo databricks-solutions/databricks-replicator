@@ -139,3 +139,45 @@ target_catalogs:
           - table_name: "file_6"
       - schema_name: "{{catalog_name}}_silver_1"
 ```
+
+
+## Size-Aware Scheduling
+
+By default, tables are dispatched in the order they are listed onto `concurrency.max_workers` threads. On estates with a few very large tables and many small ones, large tables that start late extend the run. Two optional settings under `concurrency` change dispatch. Both are off by default, and with both off the run is unchanged.
+
+| Option | Default | Behaviour |
+|--------|---------|-----------|
+| `largest_first` | `false` | Dispatch tables by `sizeInBytes`, largest first (LPT). Tables with an unknown size run last, in listed order. |
+| `size_buckets` | none | Weighted admission. A table occupies `weight` of the `max_workers` slots while it runs. `max_concurrent` caps how many tables from one bucket run at once. Small tables fill the slots a capped bucket leaves free. |
+| `skip_size_probe` | `false` | Never run the size probe (no `DESCRIBE DETAIL`). Disables `largest_first` and `size_buckets`, so dispatch is in listed order. |
+| `size_probe_timeout_seconds` | `300` | Total deadline for the size probe. Tables not probed in time are treated as unknown size. |
+
+How it works:
+- The probe runs `DESCRIBE DETAIL` once per table, in parallel on `max_workers` threads, before any table is dispatched. It reads `sizeInBytes`, `numFiles` and `format`. A per-table failure (for example a view, or a table the probe cannot read) is logged at debug and leaves that table's size unknown. It never fails the run.
+- The probe has a total deadline, `size_probe_timeout_seconds` (default `300`). Tables not probed by then are treated as unknown size. The deadline covers queued tables too, so a very large catalog can run out of time without anything hanging; a warning gives the count. A hung `DESCRIBE DETAIL` cannot be cancelled, so probes run on daemon threads: dispatch continues and a hung probe cannot keep the process alive.
+- Ordering and admission apply where tables are dispatched. With `process_schemas_in_serial: false` (default) that is catalog-wide. With `true` it is per schema.
+- Admission order (`size_buckets`), applied in list order on each pass:
+  1. A table whose bucket is already at `max_concurrent` is skipped, so the tables behind it can still start.
+  2. A table whose bucket has room but whose `weight` does not fit the free `max_workers` slots stops the pass. No later table starts until it does, so freed slots accumulate for it instead of being taken by lighter tables. Slots are idle only while that table waits for its weight.
+  3. A table whose weight is at most `max_workers` starts when it fits.
+- A table whose total weight is above `max_workers` runs alone. Config validation rejects a bucket `weight` above `max_workers`. A merged config that skipped validation is clamped to `max_workers` at dispatch, with one warning logged.
+- Bucket membership is by `sizeInBytes`: a table falls in the first bucket whose `max_bytes` is at least its size. Tables above every bounded bucket with no catch-all, and tables with unknown size, have no bucket: weight 1, no cap.
+- Config validation rejects duplicate bucket names, `max_bytes` that does not increase, a catch-all bucket that is not last, and weights above `max_workers`.
+- Dispatch decisions are logged at debug as `dispatch i/N <table> size=... bucket=... weight=... running_weight=.../max_workers bucket_running={...}`.
+
+Not included: fanning tables out over multiple compute resources (job runs or serverless chunks). That is a separate design.
+
+```yaml
+concurrency:
+  max_workers: 8
+  largest_first: true
+  size_buckets:
+    - name: "S"
+      max_bytes: 1073741824     # up to 1 GiB
+      weight: 1
+    - name: "XL"
+      weight: 4
+      max_concurrent: 1
+```
+
+The size probe is also available as a reusable module, `data_replication.size_probe` (`probe_table_sizes`, `classify_size`). It does not reuse `DatabricksOperations.describe_table_detail`, which runs an extra `DESCRIBE EXTENDED` per table.
