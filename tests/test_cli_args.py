@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 import pytest
 
@@ -62,6 +63,33 @@ class TestParseEnums:
             "catalog,schema", UCObjectType, "--uc-object-types"
         )
         assert out == [UCObjectType.CATALOG, UCObjectType.SCHEMA]
+
+    def test_model_config_leftover_rejected_and_not_listed(self):
+        with pytest.raises(ValueError, match="Invalid value") as excinfo:
+            cli_args.parse_comma_delimited_enums(
+                "{'extra': 'forbid'}", UCObjectType, "--uc-object-types"
+            )
+        valid_list = str(excinfo.value).split("Valid values are: ", 1)[1]
+        assert "{'extra': 'forbid'}" not in valid_list
+        assert "model_config" not in valid_list
+
+
+class TestCliRejectsModelConfigLeftover:
+    def test_cli_rejects_and_does_not_list_leftover(self, monkeypatch):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "data-replicator",
+                "cfg.yaml",
+                "--uc-object-types",
+                "{'extra': 'forbid'}",
+            ],
+        )
+        with pytest.raises(ValueError, match="Invalid value") as excinfo:
+            cli_args.parse_and_validate_args()
+        valid_list = str(excinfo.value).split("Valid values are: ", 1)[1]
+        assert "{'extra': 'forbid'}" not in valid_list
 
 
 # ---------- validate_args ----------
