@@ -167,3 +167,27 @@ class TestFilterGuard:
     def test_rejects_statement_level_constructs(self, expr):
         with pytest.raises(ValueError):
             validate_filter_expression(expr)
+
+
+class TestNullabilityCheckSwitch:
+    def test_nullable_into_not_null_reported_by_default(self):
+        from data_replication.streaming_table_dml import column_type_problems
+
+        src = [{"name": "a", "type": "int", "nullable": True}]
+        tgt = [{"name": "a", "type": "int", "nullable": False}]
+        assert column_type_problems(src, tgt)
+
+    def test_nullability_can_be_skipped_for_replays(self):
+        from data_replication.streaming_table_dml import column_type_problems
+
+        src = [{"name": "a", "type": "int", "nullable": True}]
+        tgt = [{"name": "a", "type": "int", "nullable": False}]
+        assert column_type_problems(src, tgt, check_nullability=False) == []
+
+    def test_type_mismatch_still_reported_without_nullability(self):
+        from data_replication.streaming_table_dml import column_type_problems
+
+        src = [{"name": "a", "type": "int", "nullable": True}]
+        tgt = [{"name": "a", "type": "string", "nullable": False}]
+        problems = column_type_problems(src, tgt, check_nullability=False)
+        assert problems and "source type int" in problems[0]

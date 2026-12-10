@@ -112,13 +112,18 @@ def build_nonempty_probe_sql(table: str) -> str:
 
 
 def column_type_problems(
-    source_columns: List[Dict], target_columns: List[Dict]
+    source_columns: List[Dict],
+    target_columns: List[Dict],
+    check_nullability: bool = True,
 ) -> List[str]:
     """Type and nullability differences that would make the INSERT fail or change data.
 
     Columns are matched by lower-cased name and must have identical type strings
-    (conservative: no implicit casts). A nullable source column cannot go into a
-    NOT NULL target column. Each column dict has ``name``, ``type``, ``nullable``.
+    (conservative: no implicit casts). With ``check_nullability`` a nullable source column
+    cannot go into a NOT NULL target column. Each column dict has ``name``, ``type``,
+    ``nullable``. Replays from the intermediate copy pass False: CTAS drops NOT NULL, so
+    the staged copy's nullability says nothing about the shared source (staging already
+    checked it), and Delta still enforces NOT NULL on the INSERT.
     """
     target_by_name = {c["name"].lower(): c for c in target_columns}
     problems = []
@@ -131,6 +136,6 @@ def column_type_problems(
             problems.append(
                 f"{src['name']}: source type {src['type']} != target type {tgt['type']}"
             )
-        if src["nullable"] and not tgt["nullable"]:
+        if check_nullability and src["nullable"] and not tgt["nullable"]:
             problems.append(f"{src['name']}: nullable in source but NOT NULL on target")
     return problems

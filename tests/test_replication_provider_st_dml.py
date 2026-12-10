@@ -51,6 +51,7 @@ def _dml_provider(
     src_meta=None,
     tgt_meta=None,
     source_empty=False,
+    inter_empty=False,
     commit_error=None,
 ):
     """Provider wired for the DML path; returns (provider, statement log)."""
@@ -103,7 +104,8 @@ def _dml_provider(
                 [_Row(num_affected_rows=inserted, num_inserted_rows=inserted)]
             )
         if statement.startswith("SELECT 1 FROM"):
-            return _Result([] if source_empty else [_Row(**{"1": 1})])
+            empty = source_empty or (inter_empty and INTER in statement)
+            return _Result([] if empty else [_Row(**{"1": 1})])
         if "count(*)" in statement:
             return _Result([_Row(n=target_rows)])
         return _Result()
@@ -584,3 +586,157 @@ class TestReplayTableDiscovery:
         )
         p._get_tables(schema, [_dml()])
         p.db_ops.filter_tables_by_type.assert_called_once()
+
+
+class TestReviewRoundTwo:
+    """Replay routing, discovery, DELETE outcome, staged guard and replay nullability."""
+
+    def test_managed_target_under_inherited_replay_is_not_routed_to_dml(self):
+        # Inherited source: intermediate must not fail a managed table; it is cloned.
+        p, log = _dml_provider(source_type="MANAGED", target_type="MANAGED")
+        dml_path = MagicMock(return_value=[])
+        p._replicate_streaming_table_dml = dml_path
+        p._replicate_table("s", _dml(source="intermediate"))
+        dml_path.assert_not_called()
+        assert any("DEEP CLONE" in q for q in log)
+
+    def test_replay_of_non_streaming_target_needs_visible_source(self):
+        from data_replication.exceptions import TableNotFoundError
+
+        p, _ = _dml_provider(missing=(SRC,), target_type="MANAGED")
+        p.processed_objects, p.completed_objects, p.shared_tables = [], [], []
+        p.catalog_name = "src"
+        p.catalog_config.catalog_name = "tgt"
+        from data_replication.config.models import SchemaConfig, TableType
+
+        schema = SchemaConfig(schema_name="s", table_types=[TableType.MANAGED])
+        with pytest.raises(TableNotFoundError, match="not visible"):
+            p._get_tables(schema, [_dml(source="intermediate")])
+
+    def test_processed_replay_table_is_not_run_twice(self):
+        from data_replication.config.models import SchemaConfig, TableType
+
+        p, _ = _dml_provider()
+        p.processed_objects, p.completed_objects, p.shared_tables = ["s.t"], [], []
+        p.catalog_name = "src"
+        p.catalog_config.catalog_name = "tgt"
+        schema = SchemaConfig(schema_name="s", table_types=[TableType.STREAMING_TABLE])
+        assert p._get_tables(schema, [_dml(source="intermediate")]) == []
+
+    def test_metadata_run_keeps_base_discovery(self):
+        from data_replication.config.models import (
+            ConcurrencyConfig,
+            SchemaConfig,
+            TableType,
+            UCObjectType,
+        )
+
+        p, _ = _dml_provider()
+        p.catalog_config.uc_object_types = [UCObjectType.TABLE]
+        p.processed_objects, p.completed_objects, p.shared_tables = [], [], []
+        p.catalog_name = "src"
+        p.catalog_config.catalog_name = "tgt"
+        p.db_ops.filter_tables_by_type.return_value = []
+        schema = SchemaConfig(
+            schema_name="s",
+            table_types=[TableType.STREAMING_TABLE],
+            concurrency=ConcurrencyConfig(),
+        )
+        p._get_tables(schema, [_dml(source="intermediate")])
+        p.db_ops.filter_tables_by_type.assert_called_once()
+
+    def test_replay_schema_kept_when_shared_catalog_is_missing(self):
+        from data_replication.config.models import (
+            ReplicationConfig,
+            SchemaConfig,
+            StreamingTableDmlConfig,
+        )
+
+        p, _ = _dml_provider()
+        p.catalog_name = "src"
+        p.catalog_config.target_schemas = [
+            SchemaConfig(
+                schema_name="s",
+                replication_config=ReplicationConfig(
+                    streaming_table_replication_mode="dml",
+                    streaming_table_dml=StreamingTableDmlConfig(source="intermediate"),
+                ),
+            )
+        ]
+        p.spark.catalog.databaseExists.return_value = False
+        p.db_ops.refresh_schema_metadata.return_value = False
+        assert [s.schema_name for s in p._get_schemas()] == ["s"]
+
+    def test_shared_schema_still_dropped_when_shared_catalog_is_missing(self):
+        from data_replication.config.models import SchemaConfig
+
+        p, _ = _dml_provider()
+        p.catalog_name = "src"
+        p.catalog_config.target_schemas = [SchemaConfig(schema_name="s")]
+        p.spark.catalog.databaseExists.return_value = False
+        p.db_ops.refresh_schema_metadata.return_value = False
+        assert p._get_schemas() == []
+
+    def test_delete_raising_after_commit_is_recorded_as_committed(self):
+        p, _ = _dml_provider(fail=lambda s, _log: s.startswith("DELETE"))
+        p.db_ops.get_latest_commit.side_effect = [{"version": 12}, {"version": 13}]
+        [r] = p._replicate_table("s", _dml(max_attempts=1))
+        assert r.status == "failed"
+        assert r.details["delete_committed"] is True
+        assert "may be missing" in r.details["target_state"]
+
+    def test_delete_raising_without_commit_is_recorded_as_not_committed(self):
+        p, _ = _dml_provider(fail=lambda s, _log: s.startswith("DELETE"))
+        p.db_ops.get_latest_commit.side_effect = [{"version": 12}, {"version": 12}]
+        [r] = p._replicate_table("s", _dml(max_attempts=1))
+        assert r.details["delete_committed"] is False
+        assert "target_state" not in r.details
+
+    def test_delete_raising_with_unreadable_history_is_unknown(self):
+        p, _ = _dml_provider(fail=lambda s, _log: s.startswith("DELETE"))
+        p.db_ops.get_latest_commit.side_effect = [
+            {"version": 12},
+            RuntimeError("history unavailable"),
+        ]
+        [r] = p._replicate_table("s", _dml(max_attempts=1))
+        assert r.details["delete_committed"] == "unknown"
+        assert "could not be verified" in r.details["target_state"]
+        assert "may be missing" in r.error_message
+
+    def test_staged_copy_empty_refused_before_delete(self):
+        p, log = _dml_provider(inter_empty=True)
+        [r] = p._replicate_table("s", _dml(use_intermediate=True))
+        assert r.status == "failed"
+        assert "is empty" in r.error_message
+        assert not any(q.startswith(("DELETE FROM", "INSERT INTO")) for q in log)
+        assert any(q.startswith("CREATE OR REPLACE") for q in log)
+
+    def test_replay_accepts_nullable_intermediate_for_not_null_target(self):
+        # CTAS drops NOT NULL, so the staged copy is nullable; staging already checked
+        # the NOT NULL source, so the replay must not refuse on nullability.
+        nullable = [
+            {"name": "a", "type": "bigint", "nullable": True},
+            {"name": "b", "type": "bigint", "nullable": True},
+        ]
+        not_null = [
+            {"name": "a", "type": "bigint", "nullable": False},
+            {"name": "b", "type": "bigint", "nullable": True},
+        ]
+        p, log = _dml_provider(src_meta=nullable, tgt_meta=not_null)
+        [r] = p._replicate_table("s", _dml(source="intermediate"))
+        assert r.status == "success"
+        assert f"DELETE FROM {TGT}" in _dml_statements(log)
+
+    def test_shared_source_nullable_into_not_null_target_still_refused(self):
+        nullable = [
+            {"name": "a", "type": "bigint", "nullable": True},
+            {"name": "b", "type": "bigint", "nullable": True},
+        ]
+        not_null = [
+            {"name": "a", "type": "bigint", "nullable": False},
+            {"name": "b", "type": "bigint", "nullable": True},
+        ]
+        p, log = _dml_provider(src_meta=nullable, tgt_meta=not_null)
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert _dml_statements(log) == []

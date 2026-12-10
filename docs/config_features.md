@@ -88,7 +88,7 @@ replication_config:
 | `backing_table_clone` (default) | Unchanged. Deep clones the ST's backing table from the DPM / backup share into the target ST's backing table. Needs the backing-table shares. |
 | `dml` | Reads the shared ST directly and writes into the existing target ST with `DELETE` + `INSERT INTO ... SELECT`. No backing-table shares are needed. |
 
-Only streaming-table sources use this setting. Tables of other types keep their deep clone.
+Only streaming-table targets use this setting. Tables whose target is not a streaming table keep their deep clone, including when `dml` and `source: intermediate` are inherited from a catalog or schema: a managed or external table is deep cloned, not failed.
 
 ```yaml
 replication_config:
@@ -108,8 +108,9 @@ Pre-checks run before the first DML statement. A failed check records a `failed`
 - the target exists and is a `STREAMING_TABLE` (a materialized view, a managed table or a missing target all fail; the target is never created or replaced);
 - the source and target column lists match (names, case-insensitive; order does not matter). `enforce_schema` has no effect in this mode: a mismatch always fails;
 - column types are identical (type strings, case-insensitive; no implicit casts), and a nullable source column is not written into a `NOT NULL` target column;
-- for a full replace (no `filter_expression`), the source has at least one row (`SELECT 1 FROM <source> LIMIT 1`). An empty source is refused unless `allow_empty_source: true`, because the DELETE would otherwise empty the target and the run would still report success;
+- for a full replace (no `filter_expression`), the table the INSERT reads has at least one row (`SELECT 1 FROM <table> LIMIT 1`): the staged copy with `use_intermediate`, probed right before the DELETE. The shared source is also probed before staging, so an empty source never overwrites a good copy. An empty source is refused unless `allow_empty_source: true`, because the DELETE would otherwise empty the target and the run would still report success;
 - `filter_expression` resolves on the target. Before that, the filter must be a single predicate: `;`, unbalanced parentheses, and top-level `UNION` / `INTERSECT` / `EXCEPT` / `LIMIT` / `ORDER` are rejected at config load (the tokenizer ignores those characters inside string literals and comments);
+- The filter is trusted SQL. It may contain subqueries that read other tables, which run with the replicator's permissions.
 - no target column is `GENERATED ALWAYS AS IDENTITY` (Delta rejects explicit values for those, see below).
 
 What runs, in order (each step's SQL is recorded in `details.statements`):
@@ -123,7 +124,7 @@ Without `use_intermediate`, the shared ST is read by the INSERT after the DELETE
 
 Recorded in the RunResult `details` and so in the audit table (`details` JSON): `replication_mode`, `delete_before_insert`, `delete_committed`, `filter_expression`, `use_intermediate`, `source`, `allow_empty_source`, `intermediate_table` (only when used), `statements`, `deleted_rows`, `inserted_rows`, `target_rows` (count after the run), `count_check` (`match` / `mismatch` / null; a full replace compares `target_rows` with `inserted_rows`, a mismatch is logged as a warning and does not fail the run), `target_version` and `target_operation` (latest Delta commit of the target after the run), and for staged or replayed runs `intermediate_version` and `intermediate_rows`. `phase` shows how far the run got (`precheck`, `stage`, `dml`, `done`). Commit lookups are best effort: if the history cannot be read, the version is recorded as null and the run still counts as successful.
 
-On a failed run after the DELETE committed, `delete_committed` is true, `deleted_rows` is set, `target_state` says the target may be missing the replaced rows, and `error_message` repeats that. Re-run the replication to restore them. Failures before the DELETE leave `delete_committed` false and the target unchanged.
+On a failed run after the DELETE committed, `delete_committed` is true, `deleted_rows` is set, `target_state` says the target may be missing the replaced rows, and `error_message` repeats that. Re-run the replication to restore them. Failures before the DELETE leave `delete_committed` false. If the DELETE's client call raised, the run compares the target's latest commit with the one read before the DELETE: a newer commit records `true`, the same commit records `false`, and an unreadable history records `unknown`, with `target_state` saying the outcome could not be verified. It is never reported as unchanged.
 
 ### Intermediate copy and replay
 With `use_intermediate: true` the shared ST is read once into `<intermediate_catalog>.<schema>.<table>`, a plain Delta table that no pipeline owns, and the target is loaded from that copy. A later run with `source: intermediate` re-loads the target from the copy without reading the share or the source workspace. This is how the target is backfilled again after a target full refresh (see below).
@@ -131,8 +132,8 @@ With `use_intermediate: true` the shared ST is read once into `<intermediate_cat
 - Retention: the copy holds the data until it is dropped or overwritten. `VACUUM` and the table's retention settings limit time travel on it.
 - Cost: it is a second full copy of the data.
 - Access: it holds a full copy of the source data, so grant access to the intermediate catalog the same way you grant it to the target.
-- A replay needs the intermediate table to exist (pre-check `does not exist` otherwise), and its columns must match the target.
-- A replay (`source: intermediate`) never reads the shared table, so it works after the source is decommissioned or the share is revoked. The run is routed before any check on the shared table.
+- A replay needs the intermediate table to exist (pre-check `does not exist` otherwise), and its column names and types must match the target. Nullability is not compared on a replay: the staged copy is a CTAS, which drops NOT NULL. Staging already checked the shared source's nullability against the target, and Delta enforces NOT NULL on the INSERT.
+- A replay (`source: intermediate`) never reads the shared table, so it works after the source is decommissioned or the share is revoked. A replayed streaming table is routed before any check on the share, and its explicit schema is kept even when the shared catalog is missing. A replayed table whose target is not a streaming table needs its source to be visible: otherwise its run fails with a `not visible` error instead of being skipped. Without an explicit `tables` list, a schema's table listing reads the shared catalog, so that run fails loudly rather than replaying.
 - `intermediate_version` on a replay is the intermediate table's latest commit at replay time, which is the copy the replay reads. It is not the version of the share that was staged, so check the intermediate table's history if you need that.
 
 ### Warnings
