@@ -1,0 +1,4442 @@
+{
+  "datasets": [
+    {
+      "name": "ds_audit",
+      "displayName": "Audit rows (all results)",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t \n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_failures",
+      "displayName": "Failure rows",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t WHERE status IN ('failed', 'skipped_permanent')\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_latest",
+      "displayName": "Latest row per object",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t WHERE is_latest = 1\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_still_failing",
+      "displayName": "Still failing (latest row is failed or skipped_permanent)",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t WHERE is_latest = 1 AND is_failing = 1\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_container_open",
+      "displayName": "Open container failures (no later row under the catalog)",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t WHERE is_open_container = 1\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_reconciliation",
+      "displayName": "Reconciliation checks",
+      "queryLines": [
+        "SELECT * FROM (SELECT *, CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest FROM (SELECT\n",
+        "  run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "  CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "  get_json_object(details, '$.table_type') AS table_type,\n",
+        "  get_json_object(details, '$.reconciliation_mode') AS reconciliation_mode,\n",
+        "  get_json_object(details, '$.version_fallback_reason') AS version_fallback_reason,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
+        "  get_json_object(details, '$.failed_checks') AS failed_checks,\n",
+        "  duration_seconds,\n",
+        "  error_message,\n",
+        "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "  CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "  -- latest result per table: the table is failing now only if this row is its latest\n",
+        "  ROW_NUMBER() OVER (\n",
+        "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
+        "FROM IDENTIFIER(:audit_table)\n",
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL'\n",
+        "  AND object_name IS NOT NULL AND object_name <> '') t) u \n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_reconciliation_failing",
+      "displayName": "Tables failing reconciliation now (latest result)",
+      "queryLines": [
+        "SELECT * FROM (SELECT *, CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest FROM (SELECT\n",
+        "  run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "  CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "  get_json_object(details, '$.table_type') AS table_type,\n",
+        "  get_json_object(details, '$.reconciliation_mode') AS reconciliation_mode,\n",
+        "  get_json_object(details, '$.version_fallback_reason') AS version_fallback_reason,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
+        "  get_json_object(details, '$.failed_checks') AS failed_checks,\n",
+        "  duration_seconds,\n",
+        "  error_message,\n",
+        "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "  CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "  -- latest result per table: the table is failing now only if this row is its latest\n",
+        "  ROW_NUMBER() OVER (\n",
+        "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
+        "FROM IDENTIFIER(:audit_table)\n",
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL'\n",
+        "  AND object_name IS NOT NULL AND object_name <> '') t) u WHERE is_latest = 1 AND status IN ('failed', 'skipped_permanent')\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layout": [
+        {
+          "widget": {
+            "name": "fi-note",
+            "multilineTextboxSpec": {
+              "lines": [
+                "Filters apply to every page and to every dataset. Date range and run_id select which rows are shown; 'latest' and 'still failing' are decided over all runs before filtering."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-run-id",
+            "queries": [
+              {
+                "name": "ds_audit_run_id",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_run_id",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_run_id",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_run_id",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_run_id",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_run_id",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_run_id",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_audit_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_failures_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_latest_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_still_failing_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_container_open_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_reconciliation_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_reconciliation_failing_run_id"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Run ID"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-operation-type",
+            "queries": [
+              {
+                "name": "ds_audit_operation_type",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_operation_type",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_operation_type",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_operation_type",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_operation_type",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_operation_type",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_operation_type",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_audit_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_failures_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_latest_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_still_failing_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_container_open_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_reconciliation_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_reconciliation_failing_operation_type"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Operation type"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 1,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-catalog",
+            "queries": [
+              {
+                "name": "ds_audit_catalog_name",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_catalog_name",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_catalog_name",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_catalog_name",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_catalog_name",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_catalog_name",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_catalog_name",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_audit_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_failures_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_latest_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_still_failing_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_container_open_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_reconciliation_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_reconciliation_failing_catalog_name"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Catalog"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 1,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-schema",
+            "queries": [
+              {
+                "name": "ds_audit_schema_name",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_schema_name",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_schema_name",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_schema_name",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_schema_name",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_schema_name",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_schema_name",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_audit_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_failures_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_latest_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_still_failing_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_container_open_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_reconciliation_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_reconciliation_failing_schema_name"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Schema"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 3,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-object-type",
+            "queries": [
+              {
+                "name": "ds_audit_object_type",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_object_type",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_object_type",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_object_type",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_object_type",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_object_type",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_object_type",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_audit_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_failures_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_latest_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_still_failing_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_container_open_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_reconciliation_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_reconciliation_failing_object_type"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Object type"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 3,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-status",
+            "queries": [
+              {
+                "name": "ds_audit_status",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_status",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_status",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_status",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_status",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_status",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_status",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_audit_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_failures_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_latest_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_still_failing_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_container_open_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_reconciliation_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_reconciliation_failing_status"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Status"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 3,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "fi-logging-time",
+            "queries": [
+              {
+                "name": "ds_audit_logging_time",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_failures_logging_time",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_latest_logging_time",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_still_failing_logging_time",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_container_open_logging_time",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_logging_time",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "ds_reconciliation_failing_logging_time",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_audit_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_failures_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_latest_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_still_failing_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_container_open_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_reconciliation_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
+                    "queryName": "ds_reconciliation_failing_logging_time"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Logged between"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 2
+          }
+        }
+      ]
+    },
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "ov-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Replication overview"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "Audit rows (run summary rows excluded). Success rate is a 0-1 fraction."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-objects",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Results"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Results"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-success",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(is_success)",
+                      "expression": "SUM(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_success)",
+                  "displayName": "Succeeded"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Succeeded"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-failed",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(is_failed)",
+                      "expression": "SUM(`is_failed`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_failed)",
+                  "displayName": "Failed (excl. skipped_permanent)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed (excl. skipped_permanent)"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-skipped",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(is_skipped)",
+                      "expression": "SUM(`is_skipped`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_skipped)",
+                  "displayName": "Skipped (incl. skipped_permanent)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Skipped (incl. skipped_permanent)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-success-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "avg(is_success)",
+                      "expression": "AVG(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(is_success)",
+                  "displayName": "Success rate"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Success rate"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-retried",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(is_retried)",
+                      "expression": "SUM(`is_retried`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_retried)",
+                  "displayName": "Retried"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Retried"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-sec-status",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### By operation and object type"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-by-operation",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "operation_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "operation_type"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                },
+                "color": {
+                  "fieldName": "status",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "status"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Results by operation and status"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-by-object-type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "object_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "object_type"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                },
+                "color": {
+                  "fieldName": "status",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "status"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Results by object type and status"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 9,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-sec-runs",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Runs over time"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 14,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-runs-over-time",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "daily(logging_time)",
+                      "expression": "DATE_TRUNC(\"DAY\", `logging_time`)"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(logging_time)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "daily(logging_time)"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                },
+                "color": {
+                  "fieldName": "status",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "status"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Results per day by status"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 15,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "ov-runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "min(logging_time)",
+                      "expression": "MIN(`logging_time`)"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "sum(is_failed)",
+                      "expression": "SUM(`is_failed`)"
+                    },
+                    {
+                      "name": "max(run_duration_seconds)",
+                      "expression": "MAX(`run_duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  },
+                  {
+                    "fieldName": "min(logging_time)",
+                    "displayName": "First logged"
+                  },
+                  {
+                    "fieldName": "count(run_id)",
+                    "displayName": "Results"
+                  },
+                  {
+                    "fieldName": "sum(is_failed)",
+                    "displayName": "Failed (excl. skipped_permanent)"
+                  },
+                  {
+                    "fieldName": "max(run_duration_seconds)",
+                    "displayName": "Run duration (s)"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Runs (click a column header to sort)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 20,
+            "width": 6,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "failures",
+      "displayName": "Failures",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "fl-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Failures"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "'Failure' = status failed or skipped_permanent. Codes come from error_code; rows written before error_code existed use a normalized message prefix (code_source = message_prefix)."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-failure-rows",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Failure rows"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failure rows"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-permanent",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "sum(is_permanent)",
+                      "expression": "SUM(`is_permanent`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_permanent)",
+                  "displayName": "Permanent"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Permanent"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-still-failing",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Still failing objects"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Still failing objects"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-by-code",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "failure_code",
+                      "expression": "`failure_code`"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "failure_code",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "failure_code"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failures by code"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-by-operation",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "failure_code",
+                      "expression": "`failure_code`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "operation_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "operation_type"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                },
+                "color": {
+                  "fieldName": "failure_code",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "failure_code"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failures by operation and code"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 5,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-sec-still",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Still failing (latest row of the object is a failure)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 10,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-still-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_still_failing",
+                  "fields": [
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    },
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "failure_code",
+                      "expression": "`failure_code`"
+                    },
+                    {
+                      "name": "attempt_number",
+                      "expression": "`attempt_number`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Object"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Latest status"
+                  },
+                  {
+                    "fieldName": "failure_code",
+                    "displayName": "Code"
+                  },
+                  {
+                    "fieldName": "attempt_number",
+                    "displayName": "Attempts"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Last attempt"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "displayName": "Error"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Still failing"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 6,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-sec-container",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Open container failures (catalog or run-wide, no later row under it)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-container-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "displayName": "Error"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Open container failures"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-sec-log",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Failure log"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 24,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-log-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_failures",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "failure_code",
+                      "expression": "`failure_code`"
+                    },
+                    {
+                      "name": "code_source",
+                      "expression": "`code_source`"
+                    },
+                    {
+                      "name": "attempt_number",
+                      "expression": "`attempt_number`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Object"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status"
+                  },
+                  {
+                    "fieldName": "failure_code",
+                    "displayName": "Code"
+                  },
+                  {
+                    "fieldName": "code_source",
+                    "displayName": "Code source"
+                  },
+                  {
+                    "fieldName": "attempt_number",
+                    "displayName": "Attempts"
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "displayName": "Error"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "All failure rows (sort by Logged)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 25,
+            "width": 6,
+            "height": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "performance",
+      "displayName": "Performance",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "pf-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Performance"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "Object durations from start_time/end_time. Retried = attempt_number > 1."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-avg",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "avg(duration_seconds)",
+                      "expression": "AVG(`duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(duration_seconds)",
+                  "displayName": "Avg duration (s)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Avg duration (s)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-max",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "max(duration_seconds)",
+                      "expression": "MAX(`duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "max(duration_seconds)",
+                  "displayName": "Slowest object (s)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Slowest object (s)"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-total",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(duration_seconds)",
+                      "expression": "SUM(`duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(duration_seconds)",
+                  "displayName": "Total object time (s)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Total object time (s)"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-retried",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "sum(is_retried)",
+                      "expression": "SUM(`is_retried`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_retried)",
+                  "displayName": "Retried objects"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Retried objects"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-retry-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "avg(is_retried)",
+                      "expression": "AVG(`is_retried`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(is_retried)",
+                  "displayName": "Retry rate"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Retry rate"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-runs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "countdistinct(run_id)",
+                      "expression": "COUNT(DISTINCT `run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "countdistinct(run_id)",
+                  "displayName": "Runs"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Runs"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-by-object-type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    },
+                    {
+                      "name": "avg(duration_seconds)",
+                      "expression": "AVG(`duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "object_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "object_type"
+                },
+                "y": {
+                  "fieldName": "avg(duration_seconds)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "avg(duration_seconds)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Avg duration by object type (s)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-by-table-type",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "table_type",
+                      "expression": "`table_type`"
+                    },
+                    {
+                      "name": "avg(duration_seconds)",
+                      "expression": "AVG(`duration_seconds`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "table_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "table_type"
+                },
+                "y": {
+                  "fieldName": "avg(duration_seconds)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "avg(duration_seconds)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Avg duration by table type (s)"
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 8,
+            "width": 3,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-throughput",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "daily(logging_time)",
+                      "expression": "DATE_TRUNC(\"DAY\", `logging_time`)"
+                    },
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    },
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(logging_time)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "daily(logging_time)"
+                },
+                "y": {
+                  "fieldName": "count(run_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "count(run_id)"
+                },
+                "color": {
+                  "fieldName": "operation_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "operation_type"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Results per day by operation"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 13,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-sec-slow",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Objects (click the Duration header to sort, descending for slowest)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "pf-slow-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    },
+                    {
+                      "name": "table_type",
+                      "expression": "`table_type`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "duration_seconds",
+                      "expression": "`duration_seconds`"
+                    },
+                    {
+                      "name": "attempt_number",
+                      "expression": "`attempt_number`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Object"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type"
+                  },
+                  {
+                    "fieldName": "table_type",
+                    "displayName": "Table type"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status"
+                  },
+                  {
+                    "fieldName": "duration_seconds",
+                    "displayName": "Duration (s)"
+                  },
+                  {
+                    "fieldName": "attempt_number",
+                    "displayName": "Attempts"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Durations"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 6,
+            "height": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "coverage",
+      "displayName": "Coverage",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "cv-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Coverage and progress"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "An object is keyed by operation, object type and catalog.schema.object. 'Latest' is the most recent row per object across all runs (container rows excluded)."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-tracked",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "countdistinct(object_key)",
+                      "expression": "COUNT(DISTINCT `object_key`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "countdistinct(object_key)",
+                  "displayName": "Objects tracked"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Objects tracked"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-ever",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "countdistinct(succeeded_object_key)",
+                      "expression": "COUNT(DISTINCT `succeeded_object_key`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "countdistinct(succeeded_object_key)",
+                  "displayName": "Succeeded at least once"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Succeeded at least once"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-never",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_audit",
+                  "fields": [
+                    {
+                      "name": "countdistinct(never_succeeded_key)",
+                      "expression": "COUNT(DISTINCT `never_succeeded_key`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "countdistinct(never_succeeded_key)",
+                  "displayName": "Never succeeded"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Never succeeded"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-latest-ok",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "sum(is_success)",
+                      "expression": "SUM(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_success)",
+                  "displayName": "Latest: succeeded"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest: succeeded"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-latest-failing",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_failing)",
+                  "displayName": "Latest: failed or skipped_permanent"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest: failed or skipped_permanent"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-latest-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "avg(is_success)",
+                      "expression": "AVG(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "avg(is_success)",
+                  "displayName": "Latest success rate"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest success rate"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-by-schema",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    },
+                    {
+                      "name": "avg(is_success)",
+                      "expression": "AVG(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "schema_name",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "schema_name"
+                },
+                "y": {
+                  "fieldName": "avg(is_success)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "avg(is_success)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest success rate by schema (0-1)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-by-schema-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    },
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    },
+                    {
+                      "name": "countdistinct(object_key)",
+                      "expression": "COUNT(DISTINCT `object_key`)"
+                    },
+                    {
+                      "name": "sum(is_success)",
+                      "expression": "SUM(`is_success`)"
+                    },
+                    {
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
+                    },
+                    {
+                      "name": "avg(is_success)",
+                      "expression": "AVG(`is_success`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema"
+                  },
+                  {
+                    "fieldName": "countdistinct(object_key)",
+                    "displayName": "Objects"
+                  },
+                  {
+                    "fieldName": "sum(is_success)",
+                    "displayName": "Succeeded"
+                  },
+                  {
+                    "fieldName": "sum(is_failing)",
+                    "displayName": "Failing"
+                  },
+                  {
+                    "fieldName": "avg(is_success)",
+                    "displayName": "Success rate"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Progress by schema (latest row per object)"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 13,
+            "width": 6,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-sec-objects",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Objects, latest status"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 20,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "cv-objects-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_latest",
+                  "fields": [
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    },
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "failure_code",
+                      "expression": "`failure_code`"
+                    },
+                    {
+                      "name": "object_ever_succeeded",
+                      "expression": "`object_ever_succeeded`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Object"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Latest status"
+                  },
+                  {
+                    "fieldName": "failure_code",
+                    "displayName": "Code"
+                  },
+                  {
+                    "fieldName": "object_ever_succeeded",
+                    "displayName": "Ever succeeded (1/0)"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Last attempt"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Objects"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 21,
+            "width": 6,
+            "height": 8
+          }
+        }
+      ]
+    },
+    {
+      "name": "reconciliation",
+      "displayName": "Reconciliation",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "rc-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Reconciliation"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-subtitle",
+            "multilineTextboxSpec": {
+              "lines": [
+                "Counts come from details.reconciliation_results.* (row_count_check, schema_check, missing_data_check). Source and target are compared at pinned versions when those were used. 'Failing now' lists each table's latest result only."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 1,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-checks",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Check results"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Check results"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-failed",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_failing)",
+                  "displayName": "Failed results (incl. skipped_permanent)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed results (incl. skipped_permanent)"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-missing",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "sum(missing_rows)",
+                      "expression": "SUM(`missing_rows`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(missing_rows)",
+                  "displayName": "Missing rows (all results)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Missing rows (all results)"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-schema",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "sum(schema_mismatch_count)",
+                      "expression": "SUM(`schema_mismatch_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(schema_mismatch_count)",
+                  "displayName": "Schema mismatches"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Schema mismatches"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-row-diff",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "sum(row_count_difference)",
+                      "expression": "SUM(`row_count_difference`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(row_count_difference)",
+                  "displayName": "Net row count difference"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Net row count difference"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-tables",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "countdistinct(full_name)",
+                      "expression": "COUNT(DISTINCT `full_name`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "countdistinct(full_name)",
+                  "displayName": "Tables"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Tables"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 5,
+            "width": 2,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-sec-counts",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Row counts per check"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-counts-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation",
+                  "fields": [
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "reconciliation_mode",
+                      "expression": "`reconciliation_mode`"
+                    },
+                    {
+                      "name": "pinned_source_version",
+                      "expression": "`pinned_source_version`"
+                    },
+                    {
+                      "name": "pinned_target_version",
+                      "expression": "`pinned_target_version`"
+                    },
+                    {
+                      "name": "source_row_count",
+                      "expression": "`source_row_count`"
+                    },
+                    {
+                      "name": "target_row_count",
+                      "expression": "`target_row_count`"
+                    },
+                    {
+                      "name": "row_count_difference",
+                      "expression": "`row_count_difference`"
+                    },
+                    {
+                      "name": "missing_rows",
+                      "expression": "`missing_rows`"
+                    },
+                    {
+                      "name": "schema_mismatch_count",
+                      "expression": "`schema_mismatch_count`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Table"
+                  },
+                  {
+                    "fieldName": "reconciliation_mode",
+                    "displayName": "Mode"
+                  },
+                  {
+                    "fieldName": "pinned_source_version",
+                    "displayName": "Source version"
+                  },
+                  {
+                    "fieldName": "pinned_target_version",
+                    "displayName": "Target version"
+                  },
+                  {
+                    "fieldName": "source_row_count",
+                    "displayName": "Source rows"
+                  },
+                  {
+                    "fieldName": "target_row_count",
+                    "displayName": "Target rows"
+                  },
+                  {
+                    "fieldName": "row_count_difference",
+                    "displayName": "Difference"
+                  },
+                  {
+                    "fieldName": "missing_rows",
+                    "displayName": "Missing rows"
+                  },
+                  {
+                    "fieldName": "schema_mismatch_count",
+                    "displayName": "Schema mismatches"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Reconciliation checks"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 6,
+            "height": 9
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-sec-failing",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Tables failing reconciliation now (latest result per table)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "rc-failing-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_reconciliation_failing",
+                  "fields": [
+                    {
+                      "name": "full_name",
+                      "expression": "`full_name`"
+                    },
+                    {
+                      "name": "failed_checks",
+                      "expression": "`failed_checks`"
+                    },
+                    {
+                      "name": "reconciliation_mode",
+                      "expression": "`reconciliation_mode`"
+                    },
+                    {
+                      "name": "version_fallback_reason",
+                      "expression": "`version_fallback_reason`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "full_name",
+                    "displayName": "Table"
+                  },
+                  {
+                    "fieldName": "failed_checks",
+                    "displayName": "Failed checks"
+                  },
+                  {
+                    "fieldName": "reconciliation_mode",
+                    "displayName": "Mode"
+                  },
+                  {
+                    "fieldName": "version_fallback_reason",
+                    "displayName": "Fallback reason"
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "displayName": "Error"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failing now"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 6,
+            "height": 7
+          }
+        }
+      ]
+    }
+  ]
+}

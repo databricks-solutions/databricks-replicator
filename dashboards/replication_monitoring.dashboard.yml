@@ -1,0 +1,17 @@
+# Opt-in bundle resource for the replication monitoring AI/BI dashboard.
+#
+# Not deployed by default: resources/*.yml is the default include. To deploy the dashboard,
+# add `- dashboards/replication_monitoring.dashboard.yml` to the include list in databricks.yml
+# and set warehouse_id (see README "Replication monitoring dashboard").
+#
+# The datasets query IDENTIFIER(:audit_table) with audit_table = audit_logging; the catalog and
+# schema come from dataset_catalog / dataset_schema.
+resources:
+  dashboards:
+    replication_monitoring:
+      display_name: Replication monitoring
+      file_path: replication_monitoring.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${var.dashboard_parent_path}
+      dataset_catalog: ${var.audit_catalog}
+      dataset_schema: ${var.audit_schema}
