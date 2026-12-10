@@ -229,6 +229,49 @@ class TestProbeDeadline:
         assert slow.ok is False and slow.size_bytes is None
         assert "deadline" in slow.error
 
+    def test_deadline_with_queued_probes_does_not_raise(self):
+        release = threading.Event()
+        spark = MagicMock()
+
+        def sql(statement):
+            df = MagicMock()
+
+            def slow():
+                release.wait(timeout=10)
+                return [_row(sizeInBytes=1, numFiles=1, format="delta")]
+
+            df.collect.side_effect = slow
+            return df
+
+        spark.sql.side_effect = sql
+        logger = MagicMock()
+        refs = [f"c.s.t{i}" for i in range(6)]
+        try:
+            infos = probe_table_sizes(
+                spark, refs, max_workers=2, timeout_seconds=0.2, logger=logger
+            )
+        finally:
+            release.set()
+
+        assert list(infos) == refs
+        assert all(not i.ok and "deadline" in i.error for i in infos.values())
+        logger.warning.assert_called_once()
+        assert "6/6" in logger.warning.call_args[0][0]
+
+    def test_probe_threads_are_daemon(self):
+        seen = []
+        spark = MagicMock()
+
+        def sql(statement):
+            seen.append(threading.current_thread().daemon)
+            df = MagicMock()
+            df.collect.return_value = [_row(sizeInBytes=1, numFiles=1, format="delta")]
+            return df
+
+        spark.sql.side_effect = sql
+        probe_table_sizes(spark, ["c.s.a", "c.s.b"], max_workers=2)
+        assert seen and all(seen)
+
     def test_no_timeout_waits_for_every_probe(self):
         spark = MagicMock()
         spark.sql.return_value.collect.return_value = [

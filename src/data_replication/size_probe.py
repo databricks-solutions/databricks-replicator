@@ -23,7 +23,9 @@ they fall back to unknown size.
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor, wait
+import queue
+import threading
+import time
 from dataclasses import dataclass
 from typing import Dict, Hashable, Optional, Sequence, Tuple, Union
 
@@ -101,30 +103,62 @@ def probe_table_sizes(
     Probes run in parallel on up to ``max_workers`` threads. The result is keyed
     by the input refs, in input order. Never raises for per-table failures.
 
-    ``timeout_seconds`` is a total deadline for the whole probe. Tables still
-    unprobed at the deadline get an unknown size with an error. A hung query
-    cannot be cancelled, so its thread is left to finish in the background
-    while the caller moves on.
+    ``timeout_seconds`` is a total deadline for the whole probe, queued tables
+    included. Tables not probed by the deadline get an unknown size with an
+    error, and a warning gives the count. A hung query cannot be cancelled, so
+    probes run on daemon threads: a hung one is abandoned and cannot keep the
+    process alive after the run ends.
     """
-    refs = list(table_refs)
+    refs = list(dict.fromkeys(table_refs))
     if not refs:
         return {}
-    executor = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(refs))))
-    try:
-        futures = {ref: executor.submit(_probe_one, spark, ref) for ref in refs}
-        wait(list(futures.values()), timeout=timeout_seconds)
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    pending: "queue.Queue[TableRef]" = queue.Queue()
+    for ref in refs:
+        pending.put(ref)
+    done: Dict[Hashable, TableSizeInfo] = {}
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def worker() -> None:
+        while not stop.is_set():
+            try:
+                ref = pending.get_nowait()
+            except queue.Empty:
+                return
+            info = _probe_one(spark, ref)
+            with lock:
+                if not stop.is_set():
+                    done[ref] = info
+
+    threads = [
+        threading.Thread(target=worker, name="size-probe", daemon=True)
+        for _ in range(max(1, min(max_workers, len(refs))))
+    ]
+    for t in threads:
+        t.start()
+    deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+    for t in threads:
+        t.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+    with lock:
+        stop.set()
+        finished = dict(done)
 
     infos: Dict[Hashable, TableSizeInfo] = {}
-    for ref, future in futures.items():
-        if future.done():
-            infos[ref] = future.result()
+    timed_out = 0
+    for ref in refs:
+        if ref in finished:
+            infos[ref] = finished[ref]
         else:
+            timed_out += 1
             infos[ref] = TableSizeInfo(
                 ref_display_name(ref),
                 error=f"size probe exceeded {timeout_seconds}s deadline",
             )
+    if timed_out and logger is not None:
+        logger.warning(
+            f"size probe hit the {timeout_seconds}s deadline: {timed_out}/{len(refs)} "
+            "tables have unknown size and are scheduled last"
+        )
 
     if logger is not None:
         for info in infos.values():
