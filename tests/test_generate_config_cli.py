@@ -1,0 +1,326 @@
+"""End-to-end tests for ``data-replicator generate-config`` with a fake source Spark
+session (information_schema rows and DESCRIBE DETAIL answers). Real
+ConfigLoader, real Pydantic models, real files in tmp_path."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+
+from data_replication.cli import main as cli_main
+from data_replication.config.loader import ConfigLoader
+from data_replication.generate_config import cli as gen
+
+GB = 1024**3
+
+ENV = {
+    "version": "1.0",
+    "environments": {
+        "test_env": {
+            "is_default": True,
+            "source_databricks_connect_config": {
+                "name": "src",
+                "host": "https://src.example.com",
+                "token": None,
+            },
+            "target_databricks_connect_config": {
+                "name": "tgt",
+                "host": "https://tgt.example.com",
+                "token": None,
+            },
+        }
+    },
+}
+
+TEMPLATE = {
+    "version": "1.0",
+    "replication_group": "i44_test",
+    "table_types": ["managed", "external", "streaming_table"],
+    "audit_config": {"audit_table": "data_replication.audit.audit_logging"},
+    "replication_config": {"enabled": True},
+    "concurrency": {"max_workers": 4, "timeout_seconds": 1800},
+    "retry": {"max_attempts": 1, "retry_delay_seconds": 5},
+    "target_catalogs": [{"catalog_name": "cat"}],
+}
+
+
+def _rows(*tuples):
+    return list(tuples)
+
+
+class FakeSpark:
+    """Answers the two query shapes generate-config issues."""
+
+    def __init__(self, scope, sizes):
+        self.scope = scope  # (schema, table, TYPE) tuples
+        self.sizes = sizes  # "cat.s.t" -> bytes (missing -> probe error)
+        self.statements = []
+
+    def sql(self, statement):
+        self.statements.append(statement)
+        df = MagicMock()
+        if "information_schema.tables" in statement:
+            df.collect.return_value = self.scope
+            return df
+        name = statement[len("DESCRIBE DETAIL ") :].replace("`", "")
+        if name not in self.sizes:
+            df.collect.side_effect = RuntimeError("no access")
+            return df
+        row = MagicMock()
+        row.asDict.return_value = {
+            "sizeInBytes": self.sizes[name],
+            "numFiles": 1,
+            "format": "delta",
+        }
+        df.collect.return_value = [row]
+        return df
+
+    def describe_statements(self):
+        return [s for s in self.statements if s.startswith("DESCRIBE")]
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    (tmp_path / "environments.yaml").write_text(yaml.safe_dump(ENV))
+    template = tmp_path / "template.yaml"
+    template.write_text(yaml.safe_dump(TEMPLATE, sort_keys=False))
+    return tmp_path
+
+
+SCOPE = [
+    ("s", "small", "MANAGED"),
+    ("s", "medium", "MANAGED"),
+    ("s", "huge", "MANAGED"),
+    ("s", "st", "STREAMING_TABLE"),
+    ("s", "v", "VIEW"),
+]
+SIZES = {
+    "cat.s.small": 1 * GB,
+    "cat.s.medium": 50 * GB,
+    "cat.s.huge": 2048 * GB,
+    "cat.s.st": 2 * GB,
+}
+
+
+def _argv(workspace, *extra):
+    return [
+        str(workspace / "template.yaml"),
+        "--env-path",
+        str(workspace / "environments.yaml"),
+        "--output-dir",
+        str(workspace / "out"),
+        "--max-group-tables",
+        "10",
+        *extra,
+    ]
+
+
+def _run(workspace, spark, *extra):
+    return gen.run(_argv(workspace, *extra), connect=lambda args, loaded: spark)
+
+
+class TestParseArgs:
+    def test_defaults(self, workspace):
+        args = gen.parse_args([str(workspace / "template.yaml")])
+        assert args.max_group_size_gb == 2000.0
+        assert args.max_group_tables == 500
+        assert args.max_workers_cap == 32
+        assert args.skip_size_probe is False
+        assert args.dry_run is False
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--max-group-size-gb", "0"],
+            ["--max-group-tables", "0"],
+            ["--max-workers-cap", "1"],
+            ["--probe-workers", "0"],
+        ],
+    )
+    def test_out_of_range_values_rejected(self, extra):
+        with pytest.raises(ValueError):
+            gen.parse_args(["t.yaml", *extra])
+
+    def test_bad_thresholds_rejected_by_run(self, workspace, capsys):
+        code = gen.run(
+            _argv(workspace, "--size-thresholds-gb", "100,10,5"),
+            connect=lambda a, cfg: FakeSpark([], {}),
+        )
+        assert code == 1
+        assert "strictly increasing" in capsys.readouterr().err
+
+
+class TestDryRun:
+    def test_writes_nothing_and_prints_plan(self, workspace, capsys):
+        spark = FakeSpark(SCOPE, SIZES)
+        code = _run(workspace, spark, "--dry-run")
+        assert code == 0
+        assert not (workspace / "out").exists()
+        out = capsys.readouterr()
+        assert "# generate-config summary" in out.out
+        assert "dry run" in out.err
+
+
+class TestRealRun:
+    def test_writes_one_validated_yaml_per_group_plus_reports(self, workspace, capsys):
+        spark = FakeSpark(SCOPE, SIZES)
+        code = _run(workspace, spark)
+        assert code == 0
+        out = workspace / "out"
+        files = sorted(p.name for p in out.glob("*.yaml"))
+        assert files == [
+            "cat__group_01_xl.yaml",
+            "cat__group_02_standard.yaml",
+            "cat__group_03_streaming.yaml",
+        ]
+        assert (
+            (out / "generate_config_summary.md")
+            .read_text()
+            .startswith("# generate-config summary")
+        )
+        assert (
+            (out / "generate_config_summary.csv")
+            .read_text()
+            .splitlines()[0]
+            .startswith("run_order,file")
+        )
+
+        # every generated file loads through the real loader, as a run would
+        for name in files:
+            config = ConfigLoader.load_from_file(
+                out / name, env_path=str(workspace / "environments.yaml")
+            )
+            assert config.target_catalogs[0].catalog_name == "cat"
+
+        xl = yaml.safe_load((out / "cat__group_01_xl.yaml").read_text())
+        assert xl["target_catalogs"][0]["target_schemas"] == [
+            {"schema_name": "s", "tables": [{"table_name": "huge"}]}
+        ]
+        standard = yaml.safe_load((out / "cat__group_02_standard.yaml").read_text())
+        (schema,) = standard["target_catalogs"][0]["target_schemas"]
+        assert schema == {
+            "schema_name": "s",
+            "exclude_tables": [{"table_name": "huge"}, {"table_name": "st"}],
+        }
+        # medium and the view stay in the whole-schema standard entry (not excluded)
+        assert "medium" not in standard_text(out)
+        streaming = yaml.safe_load((out / "cat__group_03_streaming.yaml").read_text())
+        assert streaming["target_catalogs"][0]["target_schemas"] == [
+            {"schema_name": "s", "tables": [{"table_name": "st"}]}
+        ]
+
+    def test_skip_size_probe_issues_no_describe_and_sets_flag(self, workspace):
+        spark = FakeSpark(SCOPE, SIZES)
+        code = _run(workspace, spark, "--skip-size-probe")
+        assert code == 0
+        assert spark.describe_statements() == []
+        out = workspace / "out"
+        names = sorted(p.name for p in out.glob("*.yaml"))
+        # no XL isolation without sizes: one standard group and one streaming group
+        assert names == ["cat__group_01_standard.yaml", "cat__group_02_streaming.yaml"]
+        for name in names:
+            conc = yaml.safe_load((out / name).read_text())["target_catalogs"][0][
+                "concurrency"
+            ]
+            assert conc["skip_size_probe"] is True
+            assert "size_buckets" not in conc
+        report = (out / "generate_config_summary.md").read_text()
+        assert "skipped" in report
+
+    def test_probe_failure_is_reported_as_unsized(self, workspace):
+        spark = FakeSpark([("s", "a", "MANAGED")], {})
+        assert _run(workspace, spark) == 0
+        report = (workspace / "out" / "generate_config_summary.md").read_text()
+        assert "cat.s.a" in report
+
+    def test_emit_job_yaml_writes_one_task_per_group(self, workspace):
+        spark = FakeSpark(SCOPE, SIZES)
+        assert _run(workspace, spark, "--emit-job-yaml", "--job-sequential") == 0
+        job = yaml.safe_load((workspace / "out" / gen.JOB_FILE_NAME).read_text())
+        tasks = job["resources"]["jobs"]["data_replication_generated"]["tasks"]
+        assert len(tasks) == 3
+        assert tasks[1]["depends_on"] == [{"task_key": tasks[0]["task_key"]}]
+
+    def test_stale_group_files_are_warned_about(self, workspace, capsys):
+        out = workspace / "out"
+        out.mkdir()
+        (out / "cat__group_09_standard.yaml").write_text("x")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES)) == 0
+        assert "cat__group_09_standard.yaml" in capsys.readouterr().err
+
+
+class TestFailures:
+    def test_no_catalogs_is_a_configuration_error(self, workspace, capsys):
+        (workspace / "template.yaml").write_text(
+            yaml.safe_dump({**TEMPLATE, "target_catalogs": []}, sort_keys=False)
+        )
+        code = gen.run(
+            _argv(workspace),
+            connect=lambda a, cfg: FakeSpark([], {}),
+        )
+        assert code == 1
+        assert not (workspace / "out").exists()
+        assert "target catalog" in capsys.readouterr().err
+
+    def test_invalid_group_writes_nothing(self, workspace, capsys, monkeypatch):
+        def boom(doc, path, env=None, env_path=None):
+            from data_replication.config.loader import ConfigurationError
+
+            raise ConfigurationError("bad concurrency")
+
+        monkeypatch.setattr(gen, "validate_group_document", boom)
+        code = _run(workspace, FakeSpark(SCOPE, SIZES))
+        assert code == 1
+        assert not (workspace / "out").exists()
+        assert "bad concurrency" in capsys.readouterr().err
+
+    def test_table_types_flag_is_applied_to_the_scope(self, workspace):
+        spark = FakeSpark(SCOPE, SIZES)
+        assert _run(workspace, spark, "-tt", "managed") == 0
+        # the profile query carries the table type filter
+        assert any("table_type = 'MANAGED'" in s for s in spark.statements)
+
+
+class TestDispatch:
+    def test_generate_config_is_dispatched_before_replication_parser(self, monkeypatch):
+        calls = []
+        import data_replication.generate_config.cli as module
+
+        monkeypatch.setattr(
+            module, "run", lambda argv=None, connect=None: calls.append(argv) or 0
+        )
+        monkeypatch.setattr(
+            "sys.argv", ["data-replicator", "generate-config", "t.yaml", "--dry-run"]
+        )
+        assert cli_main.main() == 0
+        assert calls == [["t.yaml", "--dry-run"]]
+
+    def test_config_path_still_goes_to_replication_parser(self, monkeypatch):
+        import data_replication.main as replication_main
+
+        seen = []
+        monkeypatch.setattr(replication_main, "main", lambda: seen.append(True) or 0)
+        monkeypatch.setattr(
+            "sys.argv", ["data-replicator", "config.yaml", "--validate-only"]
+        )
+        assert cli_main.main() == 0
+        assert seen == [True]
+
+
+def standard_text(out):
+    return (out / "cat__group_02_standard.yaml").read_text()
+
+
+def test_explicit_template_source_catalog_is_profiled(workspace):
+    template = {
+        **TEMPLATE,
+        "replication_config": {"enabled": True, "source_catalog": "src_cat"},
+    }
+    (workspace / "template.yaml").write_text(yaml.safe_dump(template, sort_keys=False))
+    spark = FakeSpark(SCOPE, {})
+    assert _run(workspace, spark, "--skip-size-probe") == 0
+    assert any(
+        "FROM `src_cat`.information_schema.tables" in s for s in spark.statements
+    )
