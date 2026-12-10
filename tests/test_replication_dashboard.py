@@ -16,7 +16,7 @@ from data_replication.constants import PERMANENT_ERROR_CODES, SKIPPED_PERMANENT_
 
 REPO = Path(__file__).resolve().parent.parent
 DASHBOARD = REPO / "dashboards" / "replication_monitoring.lvdash.json"
-RESOURCE = REPO / "resources" / "replication_monitoring.dashboard.yml"
+RESOURCE = REPO / "dashboards" / "replication_monitoring.dashboard.yml"
 BUNDLE = REPO / "databricks.yml"
 
 EXPECTED_PAGES = [
@@ -28,6 +28,7 @@ EXPECTED_PAGES = [
     "reconciliation",
 ]
 EXPECTED_DATASETS = {
+    "ds_container_open",
     "ds_audit",
     "ds_failures",
     "ds_latest",
@@ -137,7 +138,7 @@ def test_latest_row_uses_row_number_per_object(datasets):
         in sql
     )
     assert "ORDER BY logging_time DESC" in sql
-    assert "WHERE is_latest = 1 AND status = 'failed'" in _sql(
+    assert "WHERE is_latest = 1 AND is_failing = 1" in _sql(
         datasets["ds_still_failing"]
     )
 
@@ -262,3 +263,12 @@ def test_bundle_resource_is_consistent_with_databricks_yml():
 def test_dashboard_file_has_no_variable_placeholders():
     # DAB does not resolve ${var...} inside dashboard JSON (deploy fails), so none may remain.
     assert "${" not in DASHBOARD.read_text()
+
+
+def test_dashboard_is_opt_in_and_job_deploys_need_no_warehouse():
+    bundle = yaml.safe_load(BUNDLE.read_text())
+    # The default include glob must not pick up the dashboard resource.
+    assert bundle["include"] == ["resources/*.yml"]
+    assert not list((REPO / "resources").glob("replication_monitoring*"))
+    # warehouse_id has an empty default so validate/deploy of the job resources needs no --var.
+    assert bundle["variables"]["warehouse_id"]["default"] == ""

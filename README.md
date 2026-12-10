@@ -274,35 +274,49 @@ databricks bundle deploy
 
 ## Replication monitoring dashboard
 
-`dashboards/replication_monitoring.lvdash.json` is an AI/BI (Lakeview) dashboard over the audit table (`audit_config.audit_table`). It has pages for Overview, Failures (including "still failing"), Performance, Coverage and Reconciliation, plus a Filters page (run ID, operation type, catalog, schema, object type, status, logged-between) that applies to every page.
+`dashboards/replication_monitoring.lvdash.json` is an AI/BI (Lakeview) dashboard over the audit table (`audit_config.audit_table`). It has pages for Overview, Failures (still failing and open container failures), Performance, Coverage and Reconciliation, plus a Filters page (run ID, operation type, catalog, schema, object type, status, logged between) that applies to every page and every dataset.
 
-**Deploy with the bundle** (`resources/replication_monitoring.dashboard.yml`):
+**Deploy (opt-in).** The dashboard is not part of the default bundle, so existing job deploys are unchanged. To deploy it:
 
-```bash
-databricks bundle deploy -t dev --var warehouse_id=<sql-warehouse-id>
-```
+1. Add the resource to the include list in `databricks.yml`:
+   ```yaml
+   include:
+     - resources/*.yml
+     - dashboards/replication_monitoring.dashboard.yml
+   ```
+2. Deploy with the warehouse ID (validation fails with "dashboard warehouse_id is required" if it is missing):
+   ```bash
+   databricks bundle deploy -t dev --var warehouse_id=<sql-warehouse-id>
+   ```
 
-Variables (set in `databricks.yml`, override with `--var`):
+Variables (defined in `databricks.yml`, override with `--var`):
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `audit_catalog` | `data_replication` | Catalog of the audit table |
 | `audit_schema` | `audit` | Schema of the audit table |
-| `warehouse_id` | (required) | SQL warehouse the dashboard runs on |
+| `warehouse_id` | (empty; required with the dashboard include) | SQL warehouse the dashboard runs on |
 | `dashboard_parent_path` | `/Workspace/Users/<you>/replication_dashboards` | Folder the dashboard is created in |
 
-The dashboard reads `<audit_catalog>.<audit_schema>.audit_logging`. The table name is fixed in the dashboard's dataset parameter (`audit_table` = `audit_logging`), so a differently named audit table needs that parameter edited in the JSON before deploying.
+The dashboard reads `<audit_catalog>.<audit_schema>.audit_logging`. Bundle variables are not substituted inside dashboard JSON (a `${var...}` reference there fails deploy), so the catalog and schema are applied by `dataset_catalog` / `dataset_schema`, and the table name is fixed in the `audit_table` parameter default of all six datasets. A differently named audit table needs that default edited in the JSON before deploy.
 
-**Permissions**: the deploying user needs `CAN USE` on the warehouse and `SELECT` on the audit table. Viewers need the same to see the data.
+**Permissions**: the deploying user needs `CAN USE` on the warehouse and `SELECT` on the audit table. Viewers need the dashboard shared with them plus the same table access.
 
-**Notes on the data**
+**Audit table requirement**: the datasets select the `error_code` column. The audit logger tries to add it to an existing table on each run. If that `ALTER` is refused (it needs MODIFY on the table), an owner or a user with MODIFY must run it once, otherwise the dashboard queries fail:
+```sql
+ALTER TABLE <audit_catalog>.<audit_schema>.audit_logging ADD COLUMNS (error_code STRING)
+```
 
-- Object rows are `replication`, `uc_replication`, `backup` and `reconciliation`. Run summary rows (`*_summary`, object type `ALL`) are excluded from all counts.
+**How the data is read**
+
+- Every dataset scans the whole audit table: the window functions that decide "latest" run before the filters, so the filters only select which rows are shown.
+- Run summary rows (`*_summary`, object type `ALL`) are excluded.
+- A "failure" is status `failed` or `skipped_permanent`.
 - Failure codes come from `error_code`. Rows written before `error_code` existed use a normalized message prefix (`UNCLASSIFIED: ...`), shown with `code_source = message_prefix`.
-- "Latest" and "still failing" are computed per object over all runs, before the global filters. The date range and other filters then select which of those latest rows are shown.
-- Reconciliation counts are read from `details.reconciliation_results.*` (`row_count_check.source_count`, `missing_data_check.total_missing_rows`, `schema_check.mismatch_count`).
-
-The audit table needs the `error_code` column written by #43; the logger adds it to existing tables on the next run.
+- **Still failing** = objects whose latest row across all runs is a failure (`failed` or `skipped_permanent`). Ties on `logging_time` are broken by `end_time`, then `attempt_number`; on a full tie a failure wins.
+- **Open container failures** = per-catalog or run-wide failure rows (no object) with no later row under the same catalog for the same operation (run-wide rows: the same operation). Any later row under the catalog clears it, including a success. These are listed separately and are not part of "still failing".
+- **Tables failing reconciliation now** = each table's latest reconciliation result, if it failed.
+- Reconciliation counts come from `details.reconciliation_results.*` (`row_count_check.source_count`, `missing_data_check.total_missing_rows`, `schema_check.mismatch_count`) and `details.pinned_versions.*`.
 
 ## How to get help
 

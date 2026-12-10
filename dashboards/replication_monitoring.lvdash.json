@@ -2,16 +2,20 @@
   "datasets": [
     {
       "name": "ds_audit",
-      "displayName": "Audit rows (object level)",
+      "displayName": "Audit rows (all results)",
       "queryLines": [
         "WITH base AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
         "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
-        "      ORDER BY logging_time DESC, start_time DESC) AS latest_rank,\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -22,8 +26,12 @@
         "enriched AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
-        "    CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
         "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
         "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
         "      COALESCE(\n",
         "        error_code,\n",
@@ -32,16 +40,20 @@
         "        END,\n",
         "        'UNKNOWN')\n",
         "    END AS failure_code,\n",
-        "    error_code,\n",
-        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
-        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
-        "    END AS code_source,\n",
         "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
         "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
-        "    CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name)) AS object_key,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows (no object): open while no later row exists under the same catalog\n",
+        "    -- (same operation for run-wide rows with no catalog)\n",
+        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
+        "      AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
         "    object_ever_succeeded,\n",
         "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
         "  FROM base\n",
@@ -82,9 +94,13 @@
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
         "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
-        "      ORDER BY logging_time DESC, start_time DESC) AS latest_rank,\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -95,8 +111,12 @@
         "enriched AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
-        "    CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
         "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
         "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
         "      COALESCE(\n",
         "        error_code,\n",
@@ -105,16 +125,20 @@
         "        END,\n",
         "        'UNKNOWN')\n",
         "    END AS failure_code,\n",
-        "    error_code,\n",
-        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
-        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
-        "    END AS code_source,\n",
         "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
         "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
-        "    CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name)) AS object_key,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows (no object): open while no later row exists under the same catalog\n",
+        "    -- (same operation for run-wide rows with no catalog)\n",
+        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
+        "      AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
         "    object_ever_succeeded,\n",
         "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
         "  FROM base\n",
@@ -155,9 +179,13 @@
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
         "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
-        "      ORDER BY logging_time DESC, start_time DESC) AS latest_rank,\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -168,8 +196,12 @@
         "enriched AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
-        "    CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
         "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
         "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
         "      COALESCE(\n",
         "        error_code,\n",
@@ -178,16 +210,20 @@
         "        END,\n",
         "        'UNKNOWN')\n",
         "    END AS failure_code,\n",
-        "    error_code,\n",
-        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
-        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
-        "    END AS code_source,\n",
         "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
         "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
-        "    CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name)) AS object_key,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows (no object): open while no later row exists under the same catalog\n",
+        "    -- (same operation for run-wide rows with no catalog)\n",
+        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
+        "      AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
         "    object_ever_succeeded,\n",
         "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
         "  FROM base\n",
@@ -221,16 +257,20 @@
     },
     {
       "name": "ds_still_failing",
-      "displayName": "Still failing (latest is failed)",
+      "displayName": "Still failing (latest row is failed or skipped_permanent)",
       "queryLines": [
         "WITH base AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
         "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
-        "      ORDER BY logging_time DESC, start_time DESC) AS latest_rank,\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -241,8 +281,12 @@
         "enriched AS (\n",
         "  SELECT\n",
         "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
-        "    CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
         "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
         "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
         "      COALESCE(\n",
         "        error_code,\n",
@@ -251,16 +295,20 @@
         "        END,\n",
         "        'UNKNOWN')\n",
         "    END AS failure_code,\n",
-        "    error_code,\n",
-        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
-        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
-        "    END AS code_source,\n",
         "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
         "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
-        "    CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name)) AS object_key,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows (no object): open while no later row exists under the same catalog\n",
+        "    -- (same operation for run-wide rows with no catalog)\n",
+        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
+        "      AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
         "    object_ever_succeeded,\n",
         "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
         "  FROM base\n",
@@ -272,7 +320,92 @@
         "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
         "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
         "FROM enriched\n",
-        ") t WHERE is_latest = 1 AND status = 'failed'\n"
+        ") t WHERE is_latest = 1 AND is_failing = 1\n"
+      ],
+      "parameters": [
+        {
+          "displayName": "Audit table",
+          "keyword": "audit_table",
+          "dataType": "STRING",
+          "defaultSelection": {
+            "values": {
+              "dataType": "STRING",
+              "values": [
+                {
+                  "value": "audit_logging"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "ds_container_open",
+      "displayName": "Open container failures (no later row under the catalog)",
+      "queryLines": [
+        "WITH base AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message, error_code,\n",
+        "    get_json_object(details, '$.table_type') AS table_type,\n",
+        "    CASE WHEN object_name IS NULL OR object_name = '' THEN 1 ELSE 0 END AS is_container,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
+        "    ROW_NUMBER() OVER (\n",
+        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
+        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
+        "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
+        "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
+        "    MAX(end_time) OVER (PARTITION BY run_id) AS run_ended\n",
+        "  FROM IDENTIFIER(:audit_table)\n",
+        "  WHERE RIGHT(operation_type, 8) <> '_summary' AND object_type <> 'ALL'\n",
+        "),\n",
+        "enriched AS (\n",
+        "  SELECT\n",
+        "    run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
+        "    CONCAT_WS('.', catalog_name, NULLIF(schema_name, ''), NULLIF(object_name, '')) AS full_name,\n",
+        "    table_type, start_time, end_time, duration_seconds, attempt_number, max_attempts, error_message,\n",
+        "    error_code,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      CASE WHEN error_code IS NOT NULL THEN 'error_code' ELSE 'message_prefix' END\n",
+        "    END AS code_source,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN\n",
+        "      COALESCE(\n",
+        "        error_code,\n",
+        "        CASE WHEN error_message IS NULL THEN NULL ELSE CONCAT('UNCLASSIFIED: ',\n",
+        "          LEFT(REGEXP_REPLACE(REGEXP_REPLACE(error_message, '`[^`]*`', '<obj>'), '[0-9]+', 'N'), 60))\n",
+        "        END,\n",
+        "        'UNKNOWN')\n",
+        "    END AS failure_code,\n",
+        "    CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "    CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "    CASE WHEN status IN ('skipped', 'skipped_permanent') THEN 1 ELSE 0 END AS is_skipped,\n",
+        "    CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
+        "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
+        "    -- object rows: latest row of the object across all runs\n",
+        "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
+        "    -- container rows (no object): open while no later row exists under the same catalog\n",
+        "    -- (same operation for run-wide rows with no catalog)\n",
+        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
+        "      AS is_open_container,\n",
+        "    CASE WHEN is_container = 0 THEN\n",
+        "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
+        "    END AS object_key,\n",
+        "    object_ever_succeeded,\n",
+        "    unix_timestamp(run_ended) - unix_timestamp(run_started) AS run_duration_seconds\n",
+        "  FROM base\n",
+        ")\n",
+        "SELECT * FROM (\n",
+        "SELECT\n",
+        "  *,\n",
+        "  CASE WHEN failure_code IN ('TABLE_OR_VIEW_NOT_FOUND', 'SCHEMA_NOT_FOUND', 'CATALOG_NOT_FOUND', 'PERMISSION_DENIED', 'UNSUPPORTED_TYPE') THEN 1 ELSE 0 END AS is_permanent,\n",
+        "  CASE WHEN object_ever_succeeded = 1 THEN object_key END AS succeeded_object_key,\n",
+        "  CASE WHEN object_ever_succeeded = 0 THEN object_key END AS never_succeeded_key\n",
+        "FROM enriched\n",
+        ") t WHERE is_open_container = 1\n"
       ],
       "parameters": [
         {
@@ -296,26 +429,29 @@
       "name": "ds_reconciliation",
       "displayName": "Reconciliation checks",
       "queryLines": [
-        "SELECT * FROM (SELECT\n",
+        "SELECT * FROM (SELECT *, CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest FROM (SELECT\n",
         "  run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "  CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
         "  get_json_object(details, '$.table_type') AS table_type,\n",
         "  get_json_object(details, '$.reconciliation_mode') AS reconciliation_mode,\n",
         "  get_json_object(details, '$.version_fallback_reason') AS version_fallback_reason,\n",
-        "  CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
-        "  CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
         "  get_json_object(details, '$.failed_checks') AS failed_checks,\n",
         "  duration_seconds,\n",
         "  error_message,\n",
         "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
-        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success\n",
+        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "  -- latest result per table: the table is failing now only if this row is its latest\n",
+        "  ROW_NUMBER() OVER (\n",
+        "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
         "FROM IDENTIFIER(:audit_table)\n",
-        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t \n"
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t) u \n"
       ],
       "parameters": [
         {
@@ -337,28 +473,31 @@
     },
     {
       "name": "ds_reconciliation_failing",
-      "displayName": "Failing reconciliation checks",
+      "displayName": "Tables failing reconciliation now (latest result)",
       "queryLines": [
-        "SELECT * FROM (SELECT\n",
+        "SELECT * FROM (SELECT *, CASE WHEN latest_rank = 1 THEN 1 ELSE 0 END AS is_latest FROM (SELECT\n",
         "  run_id, logging_time, operation_type, catalog_name, schema_name, object_name, object_type, status,\n",
         "  CONCAT_WS('.', catalog_name, schema_name, object_name) AS full_name,\n",
         "  get_json_object(details, '$.table_type') AS table_type,\n",
         "  get_json_object(details, '$.reconciliation_mode') AS reconciliation_mode,\n",
         "  get_json_object(details, '$.version_fallback_reason') AS version_fallback_reason,\n",
-        "  CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
-        "  CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
-        "  CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.source_version') AS BIGINT) AS pinned_source_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.pinned_versions.target_version') AS BIGINT) AS pinned_target_version,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.source_count') AS BIGINT) AS source_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.target_count') AS BIGINT) AS target_row_count,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.row_count_check.difference') AS BIGINT) AS row_count_difference,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.missing_data_check.total_missing_rows') AS BIGINT) AS missing_rows,\n",
+        "  TRY_CAST(get_json_object(details, '$.reconciliation_results.schema_check.mismatch_count') AS BIGINT) AS schema_mismatch_count,\n",
         "  get_json_object(details, '$.failed_checks') AS failed_checks,\n",
         "  duration_seconds,\n",
         "  error_message,\n",
         "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
-        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success\n",
+        "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
+        "  -- latest result per table: the table is failing now only if this row is its latest\n",
+        "  ROW_NUMBER() OVER (\n",
+        "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
         "FROM IDENTIFIER(:audit_table)\n",
-        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t WHERE status = 'failed'\n"
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t) u WHERE is_latest = 1 AND status = 'failed'\n"
       ],
       "parameters": [
         {
@@ -390,7 +529,7 @@
             "name": "fi-note",
             "multilineTextboxSpec": {
               "lines": [
-                "Filters apply to every page. Date range and run_id filter the rows shown; 'latest' and 'still failing' are computed over all runs before filtering."
+                "Filters apply to every page and to every dataset. Date range and run_id select which rows are shown; 'latest' and 'still failing' are decided over all runs before filtering."
               ]
             }
           },
@@ -458,6 +597,19 @@
                 }
               },
               {
+                "name": "ds_container_open_run_id",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_run_id",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -508,6 +660,11 @@
                     "fieldName": "run_id",
                     "displayName": "Run ID",
                     "queryName": "ds_still_failing_run_id"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID",
+                    "queryName": "ds_container_open_run_id"
                   },
                   {
                     "fieldName": "run_id",
@@ -591,6 +748,19 @@
                 }
               },
               {
+                "name": "ds_container_open_operation_type",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_operation_type",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -641,6 +811,11 @@
                     "fieldName": "operation_type",
                     "displayName": "Operation type",
                     "queryName": "ds_still_failing_operation_type"
+                  },
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation type",
+                    "queryName": "ds_container_open_operation_type"
                   },
                   {
                     "fieldName": "operation_type",
@@ -724,6 +899,19 @@
                 }
               },
               {
+                "name": "ds_container_open_catalog_name",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_catalog_name",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -774,6 +962,11 @@
                     "fieldName": "catalog_name",
                     "displayName": "Catalog",
                     "queryName": "ds_still_failing_catalog_name"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog",
+                    "queryName": "ds_container_open_catalog_name"
                   },
                   {
                     "fieldName": "catalog_name",
@@ -857,6 +1050,19 @@
                 }
               },
               {
+                "name": "ds_container_open_schema_name",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "schema_name",
+                      "expression": "`schema_name`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_schema_name",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -907,6 +1113,11 @@
                     "fieldName": "schema_name",
                     "displayName": "Schema",
                     "queryName": "ds_still_failing_schema_name"
+                  },
+                  {
+                    "fieldName": "schema_name",
+                    "displayName": "Schema",
+                    "queryName": "ds_container_open_schema_name"
                   },
                   {
                     "fieldName": "schema_name",
@@ -990,6 +1201,19 @@
                 }
               },
               {
+                "name": "ds_container_open_object_type",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "object_type",
+                      "expression": "`object_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_object_type",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -1040,6 +1264,11 @@
                     "fieldName": "object_type",
                     "displayName": "Object type",
                     "queryName": "ds_still_failing_object_type"
+                  },
+                  {
+                    "fieldName": "object_type",
+                    "displayName": "Object type",
+                    "queryName": "ds_container_open_object_type"
                   },
                   {
                     "fieldName": "object_type",
@@ -1123,6 +1352,19 @@
                 }
               },
               {
+                "name": "ds_container_open_status",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "status",
+                      "expression": "`status`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_status",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -1173,6 +1415,11 @@
                     "fieldName": "status",
                     "displayName": "Status",
                     "queryName": "ds_still_failing_status"
+                  },
+                  {
+                    "fieldName": "status",
+                    "displayName": "Status",
+                    "queryName": "ds_container_open_status"
                   },
                   {
                     "fieldName": "status",
@@ -1256,6 +1503,19 @@
                 }
               },
               {
+                "name": "ds_container_open_logging_time",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
                 "name": "ds_reconciliation_logging_time",
                 "query": {
                   "datasetName": "ds_reconciliation",
@@ -1310,6 +1570,11 @@
                   {
                     "fieldName": "logging_time",
                     "displayName": "Logged between",
+                    "queryName": "ds_container_open_logging_time"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged between",
                     "queryName": "ds_reconciliation_logging_time"
                   },
                   {
@@ -1360,7 +1625,7 @@
             "name": "ov-subtitle",
             "multilineTextboxSpec": {
               "lines": [
-                "Object-level audit rows (run summary rows excluded). Success rate is a 0-1 fraction."
+                "Audit rows (run summary rows excluded). Success rate is a 0-1 fraction."
               ]
             }
           },
@@ -1395,12 +1660,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "count(run_id)",
-                  "displayName": "Object results"
+                  "displayName": "Results"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Object results"
+                "title": "Results"
               }
             }
           },
@@ -1595,12 +1860,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "sum(is_retried)",
-                  "displayName": "Retried objects"
+                  "displayName": "Retried"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Retried objects"
+                "title": "Retried"
               }
             }
           },
@@ -1827,7 +2092,7 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Object results per day by status"
+                "title": "Results per day by status"
               }
             }
           },
@@ -1887,7 +2152,7 @@
                   },
                   {
                     "fieldName": "count(run_id)",
-                    "displayName": "Object results"
+                    "displayName": "Results"
                   },
                   {
                     "fieldName": "sum(is_failed)",
@@ -1940,7 +2205,7 @@
             "name": "fl-subtitle",
             "multilineTextboxSpec": {
               "lines": [
-                "Codes come from error_code; rows written before error_code existed use a normalized message prefix. Permanent codes are not retried by --retry-failed-only."
+                "'Failure' = status failed or skipped_permanent. Codes come from error_code; rows written before error_code existed use a normalized message prefix (code_source = message_prefix)."
               ]
             }
           },
@@ -2195,7 +2460,7 @@
             "name": "fl-sec-still",
             "multilineTextboxSpec": {
               "lines": [
-                "### Still failing (latest row for the object is failed)"
+                "### Still failing (latest row of the object is a failure)"
               ]
             }
           },
@@ -2226,6 +2491,10 @@
                     {
                       "name": "operation_type",
                       "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "status",
+                      "expression": "`status`"
                     },
                     {
                       "name": "failure_code",
@@ -2270,6 +2539,10 @@
                     "displayName": "Operation"
                   },
                   {
+                    "fieldName": "status",
+                    "displayName": "Latest status"
+                  },
+                  {
                     "fieldName": "failure_code",
                     "displayName": "Code"
                   },
@@ -2306,6 +2579,96 @@
         },
         {
           "widget": {
+            "name": "fl-sec-container",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Open container failures (catalog or run-wide, no later row under it)"
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 18,
+            "width": 6,
+            "height": 1
+          }
+        },
+        {
+          "widget": {
+            "name": "fl-container-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_container_open",
+                  "fields": [
+                    {
+                      "name": "operation_type",
+                      "expression": "`operation_type`"
+                    },
+                    {
+                      "name": "catalog_name",
+                      "expression": "`catalog_name`"
+                    },
+                    {
+                      "name": "logging_time",
+                      "expression": "`logging_time`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "error_message",
+                      "expression": "`error_message`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "operation_type",
+                    "displayName": "Operation"
+                  },
+                  {
+                    "fieldName": "catalog_name",
+                    "displayName": "Catalog"
+                  },
+                  {
+                    "fieldName": "logging_time",
+                    "displayName": "Logged"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run ID"
+                  },
+                  {
+                    "fieldName": "error_message",
+                    "displayName": "Error"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Open container failures"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 19,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
             "name": "fl-sec-log",
             "multilineTextboxSpec": {
               "lines": [
@@ -2315,7 +2678,7 @@
           },
           "position": {
             "x": 0,
-            "y": 18,
+            "y": 24,
             "width": 6,
             "height": 1
           }
@@ -2421,7 +2784,7 @@
           },
           "position": {
             "x": 0,
-            "y": 19,
+            "y": 25,
             "width": 6,
             "height": 8
           }
@@ -2867,7 +3230,7 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Object results per day by operation"
+                "title": "Results per day by operation"
               }
             }
           },
@@ -2989,7 +3352,7 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Object durations"
+                "title": "Durations"
               }
             }
           },
@@ -3028,7 +3391,7 @@
             "name": "cv-subtitle",
             "multilineTextboxSpec": {
               "lines": [
-                "An object is keyed by operation, object type and catalog.schema.object. 'Latest' is the most recent row per object across all runs."
+                "An object is keyed by operation, object type and catalog.schema.object. 'Latest' is the most recent row per object across all runs (container rows excluded)."
               ]
             }
           },
@@ -3201,7 +3564,7 @@
         },
         {
           "widget": {
-            "name": "cv-latest-failed",
+            "name": "cv-latest-failing",
             "queries": [
               {
                 "name": "main_query",
@@ -3209,8 +3572,8 @@
                   "datasetName": "ds_latest",
                   "fields": [
                     {
-                      "name": "sum(is_failed)",
-                      "expression": "SUM(`is_failed`)"
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
                     }
                   ],
                   "disaggregated": false
@@ -3222,13 +3585,13 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "sum(is_failed)",
-                  "displayName": "Latest: failed"
+                  "fieldName": "sum(is_failing)",
+                  "displayName": "Latest: failed or skipped_permanent"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Latest: failed"
+                "title": "Latest: failed or skipped_permanent"
               }
             }
           },
@@ -3359,8 +3722,8 @@
                       "expression": "SUM(`is_success`)"
                     },
                     {
-                      "name": "sum(is_failed)",
-                      "expression": "SUM(`is_failed`)"
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
                     },
                     {
                       "name": "avg(is_success)",
@@ -3393,8 +3756,8 @@
                     "displayName": "Succeeded"
                   },
                   {
-                    "fieldName": "sum(is_failed)",
-                    "displayName": "Failed"
+                    "fieldName": "sum(is_failing)",
+                    "displayName": "Failing"
                   },
                   {
                     "fieldName": "avg(is_success)",
@@ -3549,7 +3912,7 @@
             "name": "rc-subtitle",
             "multilineTextboxSpec": {
               "lines": [
-                "Counts come from details.reconciliation_results.* (row_count_check, schema_check, missing_data_check). Source and target are compared at the replicated versions when pinned versions were used."
+                "Counts come from details.reconciliation_results.* (row_count_check, schema_check, missing_data_check). Source and target are compared at pinned versions when those were used. 'Failing now' lists each table's latest result only."
               ]
             }
           },
@@ -3584,12 +3947,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "count(run_id)",
-                  "displayName": "Table checks"
+                  "displayName": "Check results"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Table checks"
+                "title": "Check results"
               }
             }
           },
@@ -3624,12 +3987,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "sum(is_failed)",
-                  "displayName": "Failed checks"
+                  "displayName": "Failed results"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Failed checks"
+                "title": "Failed results"
               }
             }
           },
@@ -3664,12 +4027,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "sum(missing_rows)",
-                  "displayName": "Missing rows"
+                  "displayName": "Missing rows (all results)"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Missing rows"
+                "title": "Missing rows (all results)"
               }
             }
           },
@@ -3805,7 +4168,7 @@
             "name": "rc-sec-counts",
             "multilineTextboxSpec": {
               "lines": [
-                "### Row counts per table"
+                "### Row counts per check"
               ]
             }
           },
@@ -3943,7 +4306,7 @@
             "name": "rc-sec-failing",
             "multilineTextboxSpec": {
               "lines": [
-                "### Failing reconciliation checks"
+                "### Tables failing reconciliation now (latest result per table)"
               ]
             }
           },
@@ -4033,7 +4396,7 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Failing checks"
+                "title": "Failing now"
               }
             }
           },
