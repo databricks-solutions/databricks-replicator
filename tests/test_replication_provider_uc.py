@@ -245,6 +245,15 @@ class TestClusterByAutoReplay:
         assert cba["action"] == "dropped"
         assert "boom" in cba["source_clustering_error"]
 
+    def test_unparseable_clustering_column_drops_clause(self):
+        p = _auto_provider(flag="DISABLE", clustering=("a..b",))
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        assert "CLUSTER" not in r.details["step1_query"]
+        cba = r.details["cluster_by_auto"]
+        assert cba["action"] == "dropped"
+        assert cba["source_clustering_error"]
+
     def test_dotted_schema_name_is_passed_unsplit_to_po_read(self):
         p = _auto_provider(flag="ENABLE")
         p.target_spark.catalog.tableExists.return_value = False

@@ -161,7 +161,7 @@ replication_config:
   # default is false to disable PO at target to enable consistent incremental deep clone. Setting to true will replicate PO settings from source to target.
   # Interaction with CLUSTER BY AUTO: a source table with CLUSTER BY AUTO needs PO on the target table. When the target's effective PO flag is not ENABLE
   # (for example, a catalog or schema the replicator created with PO disabled), table DDL replay does not copy the AUTO clause. It uses the source's current
-  # clustering columns (DESCRIBE DETAIL) as CLUSTER BY (...), or no clustering if the source has none yet, and logs a warning. The target table's clustering
+  # clustering columns (DESCRIBE DETAIL) as CLUSTER BY (...), or no clustering if the source has none yet or they can't be read, and logs a warning. The target table's clustering
   # then differs from the source. RunResult details.cluster_by_auto records the action and the target clustering columns. An unreadable PO flag is treated as disabled.
   # Set this to true to copy the source's PO setting to the target catalogs and schemas (new and existing), which keeps CLUSTER BY AUTO.
   replicate_enable_predictive_optimization: false

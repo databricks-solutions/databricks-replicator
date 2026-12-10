@@ -3170,9 +3170,10 @@ class ReplicationProvider(BaseProvider):
         }
         try:
             entries = self._source_clustering_columns(source_table)
+            paths = [parse_clustering_column(entry) for entry in entries]
         except Exception as e:
             # Without the source's columns the only replayable option is no clustering.
-            entries = []
+            entries, paths = [], []
             details["source_clustering_error"] = str(e)
             self.logger.warning(
                 f"Could not read clustering columns of {source_table} "
@@ -3180,7 +3181,6 @@ class ReplicationProvider(BaseProvider):
                 extra=log_extra,
             )
 
-        paths = [parse_clustering_column(entry) for entry in entries]
         ddl = rewrite_cluster_by_auto(ddl, paths)
         if entries:
             target_clustering = f"CLUSTER BY ({', '.join(entries)})"
