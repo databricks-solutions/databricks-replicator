@@ -166,7 +166,7 @@ def _auto_provider(
     *,
     flag="DISABLE",
     table_exists=False,
-    clustering=(["a"], ["b"]),
+    clustering=("a", "b"),
     po_error=None,
 ):
     p = _uc_provider()
@@ -174,7 +174,7 @@ def _auto_provider(
     p.db_ops.get_table_type.return_value = "MANAGED"
     p.source_dbops.show_create_table_ddl.return_value = AUTO_TABLE_DDL
     p.source_dbops.describe_table_detail.return_value = {
-        "clusteringColumns": [list(c) for c in clustering]
+        "clusteringColumns": list(clustering)
     }
     if po_error is not None:
         p.target_dbops.get_schema_predictive_optimization.side_effect = po_error
@@ -200,7 +200,7 @@ class TestClusterByAutoReplay:
         }
         p.source_dbops.describe_table_detail.assert_not_called()
         p.target_dbops.get_schema_predictive_optimization.assert_called_once_with(
-            "`tgt`.`s`"
+            "tgt", "s"
         )
 
     def test_po_disabled_rewrites_to_source_clustering_columns(self):
@@ -222,12 +222,37 @@ class TestClusterByAutoReplay:
         assert "CLUSTER BY AUTO" in p.logger.warning.call_args[0][0]
 
     def test_nested_clustering_column_is_quoted_per_part(self):
-        p = _auto_provider(clustering=(["addr", "city"],))
+        p = _auto_provider(clustering=("addr.city",))
         [r] = p._uc_replicate_ddl("s", table_config())
         assert "CLUSTER BY (`addr`.`city`)" in r.details["step1_query"]
         assert r.details["cluster_by_auto"]["target_clustering_columns"] == [
             "addr.city"
         ]
+
+    def test_dotted_column_name_stays_one_identifier(self):
+        p = _auto_provider(clustering=("`my.col`",))
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert "CLUSTER BY (`my.col`)" in r.details["step1_query"]
+        assert r.details["cluster_by_auto"]["target_clustering_columns"] == ["`my.col`"]
+
+    def test_describe_detail_failure_drops_clause_and_records_error(self):
+        p = _auto_provider(flag="DISABLE")
+        p.source_dbops.describe_table_detail.side_effect = RuntimeError("boom")
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        assert "CLUSTER" not in r.details["step1_query"]
+        cba = r.details["cluster_by_auto"]
+        assert cba["action"] == "dropped"
+        assert "boom" in cba["source_clustering_error"]
+
+    def test_dotted_schema_name_is_passed_unsplit_to_po_read(self):
+        p = _auto_provider(flag="ENABLE")
+        p.target_spark.catalog.tableExists.return_value = False
+        [r] = p._uc_replicate_ddl("my.s", table_config())
+        p.target_dbops.get_schema_predictive_optimization.assert_called_once_with(
+            "tgt", "my.s"
+        )
+        assert r.details["cluster_by_auto"]["action"] == "kept"
 
     def test_po_disabled_without_source_clustering_drops_clause(self):
         p = _auto_provider(flag="DISABLE", clustering=())

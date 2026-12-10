@@ -42,6 +42,7 @@ from ..constants import (
 from ..exceptions import ReplicationError, TableNotFoundError
 from ..sql_utils import (
     has_cluster_by_auto,
+    parse_clustering_column,
     quote_identifier,
     quote_string,
     rewrite_catalog_references,
@@ -2801,6 +2802,8 @@ class ReplicationProvider(BaseProvider):
                         source_table_type.upper(),
                         replication_operation,
                         replication_config,
+                        target_catalog,
+                        schema_name,
                         ddl_details,
                     )
                 )
@@ -3016,6 +3019,8 @@ class ReplicationProvider(BaseProvider):
         table_type: str,
         replication_operation,
         replication_config,
+        target_catalog: str,
+        schema_name: str,
         run_details: Optional[dict] = None,
     ) -> List[RunResult]:
         """
@@ -3026,6 +3031,8 @@ class ReplicationProvider(BaseProvider):
             target_table: Full target table name
             max_attempts: Maximum number of retry attempts
             replication_operation: Function to execute the replication operation
+            target_catalog: Target catalog name, unquoted (used for the PO read)
+            schema_name: Schema name, unquoted (used for the PO read)
             run_details: Optional dict the caller merges into the RunResult
                 details. Receives cluster_by_auto when the DDL had CLUSTER BY AUTO.
         Returns:
@@ -3055,7 +3062,7 @@ class ReplicationProvider(BaseProvider):
             step1_query, source_table, target_table, replication_config
         )
         step1_query, cluster_by_details = self._resolve_cluster_by_auto(
-            step1_query, source_table, target_table
+            step1_query, source_table, target_table, target_catalog, schema_name
         )
         if cluster_by_details is not None and run_details is not None:
             run_details["cluster_by_auto"] = cluster_by_details
@@ -3120,6 +3127,8 @@ class ReplicationProvider(BaseProvider):
         ddl: str,
         source_table: str,
         target_table: str,
+        target_catalog: str,
+        schema_name: str,
     ) -> tuple[str, dict | None]:
         """
         Make a source ``CLUSTER BY AUTO`` clause replayable on the target.
@@ -3127,11 +3136,13 @@ class ReplicationProvider(BaseProvider):
         ``CLUSTER BY AUTO`` needs predictive optimization (PO) on the table. The
         replicator disables PO on catalogs and schemas it creates unless
         replicate_enable_predictive_optimization is true, so replaying the clause
-        fails with CLUSTER_BY_AUTO_REQUIRES_PREDICTIVE_OPTIMIZATION. Unless the
-        target's effective PO flag is ENABLE (or the flag cannot be read), the clause
-        is replaced with the source's current clustering columns, or dropped when the
-        source has none yet. The target table then has fixed clustering, which the
-        returned details record.
+        fails with CLUSTER_BY_AUTO_REQUIRES_PREDICTIVE_OPTIMIZATION.
+
+        Only a confirmed ENABLE on the target keeps the clause. In every other case,
+        including a flag that cannot be read, the clause is replaced with the
+        source's current clustering columns (DESCRIBE DETAIL), or dropped when the
+        source has none or cannot be described. The target table then has fixed
+        clustering (or none), which the returned details record.
 
         Returns:
             (ddl, details). details is None when the DDL has no CLUSTER BY AUTO.
@@ -3140,7 +3151,7 @@ class ReplicationProvider(BaseProvider):
             return ddl, None
 
         log_extra = {"run_id": self.run_id, "operation": "uc_replication"}
-        po_flag = self._target_po_flag(target_table)
+        po_flag = self._target_po_flag(target_table, target_catalog, schema_name)
         if po_flag == "ENABLE":
             self.logger.debug(
                 f"Keeping CLUSTER BY AUTO from {source_table}: predictive optimization "
@@ -3153,14 +3164,30 @@ class ReplicationProvider(BaseProvider):
                 "target_predictive_optimization": po_flag,
             }
 
-        columns = self._source_clustering_columns(source_table)
-        column_names = [".".join(path) for path in columns]
-        ddl = rewrite_cluster_by_auto(ddl, columns)
-        if column_names:
-            target_clustering = f"CLUSTER BY ({', '.join(column_names)})"
+        details: dict = {
+            "source_clustering": "AUTO",
+            "target_predictive_optimization": po_flag,
+        }
+        try:
+            entries = self._source_clustering_columns(source_table)
+        except Exception as e:
+            # Without the source's columns the only replayable option is no clustering.
+            entries = []
+            details["source_clustering_error"] = str(e)
+            self.logger.warning(
+                f"Could not read clustering columns of {source_table} "
+                f"(DESCRIBE DETAIL): {e}",
+                extra=log_extra,
+            )
+
+        paths = [parse_clustering_column(entry) for entry in entries]
+        ddl = rewrite_cluster_by_auto(ddl, paths)
+        if entries:
+            target_clustering = f"CLUSTER BY ({', '.join(entries)})"
         else:
             target_clustering = (
-                "no liquid clustering (the source has no clustering columns yet)"
+                "no liquid clustering (the source has no clustering columns yet"
+                " or they could not be read)"
             )
         self.logger.warning(
             f"CLUSTER BY AUTO on source {source_table} is not replayed on target "
@@ -3170,14 +3197,13 @@ class ReplicationProvider(BaseProvider):
             "replicate_enable_predictive_optimization to true to keep CLUSTER BY AUTO.",
             extra=log_extra,
         )
-        return ddl, {
-            "source_clustering": "AUTO",
-            "action": "rewritten" if column_names else "dropped",
-            "target_clustering_columns": column_names,
-            "target_predictive_optimization": po_flag,
-        }
+        details["action"] = "rewritten" if entries else "dropped"
+        details["target_clustering_columns"] = list(entries)
+        return ddl, details
 
-    def _target_po_flag(self, target_table: str) -> Optional[str]:
+    def _target_po_flag(
+        self, target_table: str, target_catalog: str, schema_name: str
+    ) -> Optional[str]:
         """
         Effective predictive optimization flag on the target for ``target_table``.
 
@@ -3189,9 +3215,8 @@ class ReplicationProvider(BaseProvider):
             if self.target_spark.catalog.tableExists(target_table):
                 po = self.target_dbops.get_table_predictive_optimization(target_table)
             else:
-                # `cat`.`schema`.`table` -> `cat`.`schema`
                 po = self.target_dbops.get_schema_predictive_optimization(
-                    target_table.rsplit(".", 1)[0]
+                    target_catalog, schema_name
                 )
             return po["effective_flag"]
         except Exception as e:
@@ -3201,16 +3226,13 @@ class ReplicationProvider(BaseProvider):
             )
             return None
 
-    def _source_clustering_columns(self, source_table: str) -> list[list[str]]:
-        """Current liquid clustering column paths of the source (DESCRIBE DETAIL)."""
+    def _source_clustering_columns(self, source_table: str) -> list[str]:
+        """
+        Current clustering columns of the source, as DESCRIBE DETAIL reports them:
+        one string per column (nested fields dot-joined, dotted names backticked).
+        """
         detail = self.source_dbops.describe_table_detail(source_table) or {}
-        columns: list[list[str]] = []
-        for entry in detail.get("clusteringColumns") or []:
-            if isinstance(entry, str):
-                columns.append([entry])
-            else:
-                columns.append([str(part) for part in entry])
-        return columns
+        return [str(entry) for entry in detail.get("clusteringColumns") or []]
 
     def _uc_replicate_sql_st_mv(
         self,
