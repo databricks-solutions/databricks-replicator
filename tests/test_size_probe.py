@@ -158,3 +158,81 @@ class TestTableSizeInfo:
         assert TableSizeInfo("t", size_bytes=0).ok is True
         assert TableSizeInfo("t", size_bytes=None, error="boom").ok is False
         assert TableSizeInfo("t", size_bytes=3, error="partial").ok is False
+
+
+class TestNamesWithDotsAndTuples:
+    def test_tuple_refs_quote_each_part_separately(self):
+        spark = MagicMock()
+        seen = []
+
+        def sql(statement):
+            seen.append(statement)
+            df = MagicMock()
+            df.collect.return_value = [_row(sizeInBytes=1, numFiles=1, format="delta")]
+            return df
+
+        spark.sql.side_effect = sql
+
+        infos = probe_table_sizes(
+            spark, [("c", "s", "a.b"), ("c", "s.x", "b")], max_workers=2
+        )
+
+        assert sorted(seen) == sorted(
+            ["DESCRIBE DETAIL `c`.`s`.`a.b`", "DESCRIBE DETAIL `c`.`s.x`.`b`"]
+        )
+        assert set(infos) == {("c", "s", "a.b"), ("c", "s.x", "b")}
+        assert infos[("c", "s", "a.b")].table_name == "c.s.a.b"
+
+    def test_tuple_with_embedded_backtick_is_escaped(self):
+        spark = MagicMock()
+        spark.sql.return_value.collect.return_value = []
+
+        probe_table_sizes(spark, [("c", "s", "we`ird")])
+
+        spark.sql.assert_called_once_with("DESCRIBE DETAIL `c`.`s`.`we``ird`")
+
+
+class TestProbeDeadline:
+    def test_hung_probe_is_unknown_after_deadline_and_others_complete(self):
+        release = threading.Event()
+        spark = MagicMock()
+
+        def sql(statement):
+            df = MagicMock()
+            if "`slow`" in statement:
+
+                def hang():
+                    release.wait(timeout=10)
+                    return [_row(sizeInBytes=1, numFiles=1, format="delta")]
+
+                df.collect.side_effect = hang
+            else:
+                df.collect.return_value = [
+                    _row(sizeInBytes=7, numFiles=1, format="delta")
+                ]
+            return df
+
+        spark.sql.side_effect = sql
+
+        start = time.monotonic()
+        try:
+            infos = probe_table_sizes(
+                spark, ["c.s.fast", "c.s.slow"], max_workers=4, timeout_seconds=0.3
+            )
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+
+        assert elapsed < 5
+        assert infos["c.s.fast"].size_bytes == 7
+        slow = infos["c.s.slow"]
+        assert slow.ok is False and slow.size_bytes is None
+        assert "deadline" in slow.error
+
+    def test_no_timeout_waits_for_every_probe(self):
+        spark = MagicMock()
+        spark.sql.return_value.collect.return_value = [
+            _row(sizeInBytes=3, numFiles=1, format="delta")
+        ]
+        infos = probe_table_sizes(spark, ["c.s.a", "c.s.b"], timeout_seconds=None)
+        assert all(i.ok for i in infos.values())

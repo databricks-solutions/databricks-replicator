@@ -192,3 +192,66 @@ class TestIterCompletedWeightedAdmission:
         # xl2 never admitted while xl1 holds the only XL slot
         assert keys.count("xl2") == 1
         assert keys.index("xl2") > keys.index("xl1")
+
+
+class TestHeadOfLineReservation:
+    def test_weighted_task_starts_before_trailing_small_tasks(self):
+        """A weight-3 task must not be overtaken by weight-1 tasks behind it."""
+        admitted = []
+        tasks = [
+            Task(key="xl1", fn=lambda: None, weight=2, bucket="XL"),
+            Task(key="xl2", fn=lambda: None, weight=2, bucket="XL"),
+            Task(key="L", fn=lambda: None, weight=3, bucket="L"),
+        ] + [Task(key=f"s{i}", fn=lambda: None) for i in range(30)]
+
+        list(
+            iter_completed(
+                tasks,
+                max_workers=4,
+                bucket_caps={"XL": 1},
+                on_admit=lambda t, _u, _b: admitted.append(t.key),
+            )
+        )
+
+        assert len(admitted) == 33
+        assert admitted.index("L") < admitted.index("s0")
+
+    def test_cap_blocked_task_is_skipped_so_small_tasks_backfill(self):
+        """A task blocked by its bucket cap must not hold back the tasks behind it."""
+        gate = threading.Event()
+        admitted = []
+
+        def hold():
+            gate.wait(timeout=5)
+
+        def on_admit(task, _used, _running):
+            admitted.append(task.key)
+            if task.key == "s2":
+                gate.set()
+
+        tasks = [
+            Task(key="xl1", fn=hold, weight=1, bucket="XL"),
+            Task(key="xl2", fn=lambda: None, weight=1, bucket="XL"),
+            Task(key="s1", fn=lambda: None),
+            Task(key="s2", fn=lambda: None),
+        ]
+
+        list(
+            iter_completed(
+                tasks, max_workers=4, bucket_caps={"XL": 1}, on_admit=on_admit
+            )
+        )
+
+        # s1 and s2 backfill past the cap-blocked xl2 in the same admission pass
+        assert admitted == ["xl1", "s1", "s2", "xl2"]
+
+    def test_reservation_does_not_deadlock_when_nothing_is_running(self):
+        """An oversize head task with an empty pool still starts (runs alone)."""
+        tasks = [
+            Task(key="huge", fn=lambda: None, weight=9),
+            Task(key="s", fn=lambda: None),
+        ]
+        keys = [
+            t.key for t, f in iter_completed(tasks, max_workers=2) for _ in [f.result()]
+        ]
+        assert sorted(keys) == ["huge", "s"]

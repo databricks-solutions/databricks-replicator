@@ -358,6 +358,8 @@ concurrency:
   #     max_concurrent: 1
   # Optional: never run the size probe (no DESCRIBE DETAIL). Turns off largest_first and size_buckets. default is false.
   skip_size_probe: false
+  # Optional: total deadline in seconds for the size probe (DESCRIBE DETAIL per table). Tables not probed in time are treated as unknown size. default is 300.
+  size_probe_timeout_seconds: 300
 
 # Optional: Retry settings at replication group level
 retry:

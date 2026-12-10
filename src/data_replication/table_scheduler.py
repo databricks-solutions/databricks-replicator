@@ -72,11 +72,17 @@ def iter_completed(
 ) -> Iterator[Tuple[Task, Future]]:
     """Run ``tasks`` on a thread pool and yield ``(task, future)`` on completion.
 
-    Admission: tasks are considered in list order. A task starts when
-    ``used_weight + task.weight <= max_workers`` (or nothing is running, so an
-    oversize task still runs alone) and its bucket, if capped, has a free slot.
-    A task that does not fit is skipped, so later smaller tasks can use the
-    spare slots instead of waiting behind it.
+    Admission, in list order, on each pass:
+
+    - A task whose bucket is at its ``bucket_caps`` limit is skipped, so the
+      tasks behind it can still start (backfill).
+    - A task whose bucket has room but whose weight does not fit the free
+      worker slots stops the pass. No later task starts until it does, so
+      freed slots accumulate for it instead of being taken by lighter tasks.
+      Slots stay idle only while that task waits for its weight.
+    - A task starts when ``used_weight + task.weight <= max_workers``. If
+      nothing is running it always starts, so a task heavier than the pool
+      runs alone instead of deadlocking.
 
     ``on_admit(task, used_weight, bucket_running)`` is called on each start.
     """
@@ -91,15 +97,17 @@ def iter_completed(
             index = 0
             while index < len(pending):
                 task = pending[index]
-                fits_weight = used_weight + task.weight <= max_workers or not running
-                fits_bucket = (
-                    task.bucket is None
-                    or task.bucket not in caps
-                    or bucket_running[task.bucket] < caps[task.bucket]
+                cap_blocked = (
+                    task.bucket is not None
+                    and task.bucket in caps
+                    and bucket_running[task.bucket] >= caps[task.bucket]
                 )
-                if not (fits_weight and fits_bucket):
+                if cap_blocked:
                     index += 1
                     continue
+                fits_weight = used_weight + task.weight <= max_workers or not running
+                if not fits_weight:
+                    break  # reserve the freed slots for this task
                 pending.pop(index)
                 running[executor.submit(task.fn, *task.args)] = task
                 used_weight += task.weight

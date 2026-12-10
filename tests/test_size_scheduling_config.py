@@ -78,3 +78,12 @@ class TestSizeBucketValidation:
     def test_unknown_keys_rejected(self):
         with pytest.raises(ValidationError):
             SizeBucketConfig(name="x", cap=1)
+
+
+class TestProbeTimeoutConfig:
+    def test_default_probe_deadline_is_five_minutes(self):
+        assert ConcurrencyConfig().size_probe_timeout_seconds == 300
+
+    def test_probe_deadline_bounds(self):
+        with pytest.raises(ValidationError):
+            ConcurrencyConfig(size_probe_timeout_seconds=0)

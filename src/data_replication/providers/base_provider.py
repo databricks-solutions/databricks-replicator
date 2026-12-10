@@ -67,7 +67,7 @@ from ..scope import (
     build_schema_table_filter_expression,
     table_type_filter_expression,
 )
-from ..size_probe import classify_size, probe_table_sizes
+from ..size_probe import classify_size, probe_table_sizes, ref_display_name
 from ..table_scheduler import Task, iter_completed, order_largest_first
 
 
@@ -758,7 +758,8 @@ class BaseProvider(ABC):
         listed order on a pool of concurrency.max_workers threads. With it on,
         tables are ordered largest-first (largest_first) and/or admitted by size
         bucket weight and per-bucket caps (size_buckets). Sizes come from one
-        DESCRIBE DETAIL probe per table; unknown sizes go last at weight 1.
+        DESCRIBE DETAIL probe per table, bounded by size_probe_timeout_seconds;
+        unknown sizes go last at weight 1.
         """
         tasks = [
             Task(key=(schema_name, table_name), fn=fn, args=args)
@@ -767,19 +768,20 @@ class BaseProvider(ABC):
         if not self._size_aware_enabled(concurrency):
             return iter_completed(tasks, max_workers=concurrency.max_workers)
 
-        full_names = {
-            task.key: f"{self.catalog_name}.{task.key[0]}.{task.key[1]}"
-            for task in tasks
+        # Refs are (catalog, schema, table) tuples so dotted names stay unambiguous.
+        refs = {
+            task.key: (self.catalog_name, task.key[0], task.key[1]) for task in tasks
         }
         sizes = probe_table_sizes(
             self.db_ops.spark,
-            list(full_names.values()),
+            list(refs.values()),
             max_workers=concurrency.max_workers,
             logger=self.logger,
+            timeout_seconds=concurrency.size_probe_timeout_seconds,
         )
 
         def size_of(task: Task) -> Optional[int]:
-            info = sizes.get(full_names[task.key])
+            info = sizes.get(refs[task.key])
             return info.size_bytes if info and info.ok else None
 
         if concurrency.largest_first:
@@ -788,14 +790,25 @@ class BaseProvider(ABC):
         buckets = concurrency.size_buckets or []
         if buckets:
             classified = []
+            clamped: set = set()
             for task in tasks:
                 bucket = classify_size(size_of(task), buckets)
+                weight = bucket.weight if bucket else 1
+                if weight > concurrency.max_workers:
+                    # Config validation covers this, but a merged config can skip it.
+                    clamped.add(bucket.name)
+                    weight = concurrency.max_workers
                 classified.append(
                     replace(
                         task,
-                        weight=bucket.weight if bucket else 1,
+                        weight=weight,
                         bucket=bucket.name if bucket else None,
                     )
+                )
+            if clamped:
+                self.logger.warning(
+                    f"size bucket weight above max_workers={concurrency.max_workers} "
+                    f"clamped to max_workers for buckets {sorted(clamped)}"
                 )
             tasks = classified
         caps = {b.name: b.max_concurrent for b in buckets if b.max_concurrent}
@@ -813,7 +826,7 @@ class BaseProvider(ABC):
             admitted["n"] += 1
             size = size_of(task)
             self.logger.debug(
-                f"dispatch {admitted['n']}/{total} {full_names[task.key]} "
+                f"dispatch {admitted['n']}/{total} {ref_display_name(refs[task.key])} "
                 f"size={size if size is not None else 'unknown'} "
                 f"bucket={task.bucket or '-'} weight={task.weight} "
                 f"running_weight={used_weight}/{concurrency.max_workers} "

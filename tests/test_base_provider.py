@@ -1565,3 +1565,73 @@ class TestSizeAwareDispatch:
         admit = [m for m in caplog.messages if m.startswith("dispatch ")]
         assert any("c.s.b" in m and "bucket=XL" in m for m in admit)
         assert any("c.s.a" in m and "bucket=S" in m for m in admit)
+
+
+class TestSizeAwareDispatchHardening:
+    def test_weight_above_max_workers_after_merge_is_clamped_and_logged_once(
+        self, caplog
+    ):
+        p = _provider(
+            concurrency=ConcurrencyConfig(
+                max_workers=4,
+                size_buckets=[SizeBucketConfig(name="XL", weight=4)],
+            )
+        )
+        schema = SchemaConfig(schema_name="s", concurrency=p.catalog_config.concurrency)
+        # Simulates a merged config that skipped the model validator.
+        p.catalog_config.concurrency.max_workers = 2
+        p.db_ops.spark = _describe_spark({"c.s.a": 5000, "c.s.b": 6000})
+        items = [
+            {"schema_config": schema, "table_config": TableConfig(table_name=n)}
+            for n in ("a", "b")
+        ]
+
+        with caplog.at_level(logging.DEBUG, logger="tests.base_provider"):
+            results = p._process_schema_tables(items, "c", None)
+
+        assert len(results) == 2
+        clamp_logs = [m for m in caplog.messages if "clamped" in m]
+        assert len(clamp_logs) == 1
+        admits = [m for m in caplog.messages if m.startswith("dispatch ")]
+        assert all("weight=2" in m for m in admits)
+
+    def test_dotted_table_names_are_probed_and_sized_per_part(self):
+        p = _provider(
+            concurrency=ConcurrencyConfig(
+                max_workers=1,
+                largest_first=True,
+            )
+        )
+        sizes = {("c", "s", "a.b"): 10, ("c", "s", "x.y"): 9000}
+        spark = MagicMock()
+
+        def sql(statement):
+            parts = tuple(statement[len("DESCRIBE DETAIL ") + 1 : -1].split("`.`"))
+            row = MagicMock()
+            row.asDict.return_value = {
+                "sizeInBytes": sizes[parts],
+                "numFiles": 1,
+                "format": "delta",
+            }
+            df = MagicMock()
+            df.collect.return_value = [row]
+            return df
+
+        spark.sql.side_effect = sql
+        p.db_ops.spark = spark
+        calls = []
+
+        def record(schema_config, table_config):
+            calls.append(table_config.table_name)
+            return [_rr(table_config.table_name, "success", schema_config.schema_name)]
+
+        p.process_table = record
+        schema = SchemaConfig(schema_name="s", concurrency=p.catalog_config.concurrency)
+        items = [
+            {"schema_config": schema, "table_config": TableConfig(table_name=n)}
+            for n in ("a.b", "x.y")
+        ]
+
+        p._process_schema_tables(items, "c", None)
+
+        assert calls == ["x.y", "a.b"]
