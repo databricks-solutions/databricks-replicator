@@ -311,11 +311,15 @@ ALTER TABLE <audit_catalog>.<audit_schema>.audit_logging ADD COLUMNS (error_code
 
 - Every dataset scans the whole audit table: the window functions that decide "latest" run before the filters, so the filters only select which rows are shown.
 - Run summary rows (`*_summary`, object type `ALL`) are excluded.
-- A "failure" is status `failed` or `skipped_permanent`.
+- A "failure" is status `failed` or `skipped_permanent`. The Overview's "Failed" counter and the Runs table's "Failed" column count only status `failed`, and are labelled that way; `skipped_permanent` is counted in "Skipped".
 - Failure codes come from `error_code`. Rows written before `error_code` existed use a normalized message prefix (`UNCLASSIFIED: ...`), shown with `code_source = message_prefix`.
 - **Still failing** = objects whose latest row across all runs is a failure (`failed` or `skipped_permanent`). Ties on `logging_time` are broken by `end_time`, then `attempt_number`; on a full tie a failure wins.
-- **Open container failures** = per-catalog or run-wide failure rows (no object) with no later row under the same catalog for the same operation (run-wide rows: the same operation). Any later row under the catalog clears it, including a success. These are listed separately and are not part of "still failing".
-- **Tables failing reconciliation now** = each table's latest reconciliation result, if it failed.
+- **Open container failures** are failure rows with no object name. Each is scoped:
+  - run-wide (no catalog): open until a later row of the same operation runs, of any catalog or object. If the operation never runs again, the row stays open.
+  - catalog-level (catalog set, no schema or object): open until a later row of the same operation under that catalog, of any schema or object, runs. A partial run (`-ts` or `-tb`) under the catalog therefore clears the catalog's container row.
+  - schema-level (schema set, no object): open until a later row of the same operation in that schema runs. A later row in another schema does not clear it.
+  These are listed separately and are not part of "still failing".
+- **Tables failing reconciliation now** = each table's latest reconciliation result, if it failed or was skipped as permanent. Container rows are not tables.
 - Reconciliation counts come from `details.reconciliation_results.*` (`row_count_check.source_count`, `missing_data_check.total_missing_rows`, `schema_check.mismatch_count`) and `details.pinned_versions.*`.
 
 ## How to get help

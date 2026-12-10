@@ -13,9 +13,11 @@
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
         "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
-        "    ROW_NUMBER() OVER (\n",
-        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
-        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -47,10 +49,13 @@
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
         "    -- object rows: latest row of the object across all runs\n",
         "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    -- container rows (no object): open while no later row exists under the same catalog\n",
-        "    -- (same operation for run-wide rows with no catalog)\n",
-        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
-        "      AS is_open_container,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
         "    CASE WHEN is_container = 0 THEN\n",
         "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
         "    END AS object_key,\n",
@@ -98,9 +103,11 @@
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
         "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
-        "    ROW_NUMBER() OVER (\n",
-        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
-        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -132,10 +139,13 @@
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
         "    -- object rows: latest row of the object across all runs\n",
         "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    -- container rows (no object): open while no later row exists under the same catalog\n",
-        "    -- (same operation for run-wide rows with no catalog)\n",
-        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
-        "      AS is_open_container,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
         "    CASE WHEN is_container = 0 THEN\n",
         "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
         "    END AS object_key,\n",
@@ -183,9 +193,11 @@
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
         "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
-        "    ROW_NUMBER() OVER (\n",
-        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
-        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -217,10 +229,13 @@
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
         "    -- object rows: latest row of the object across all runs\n",
         "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    -- container rows (no object): open while no later row exists under the same catalog\n",
-        "    -- (same operation for run-wide rows with no catalog)\n",
-        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
-        "      AS is_open_container,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
         "    CASE WHEN is_container = 0 THEN\n",
         "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
         "    END AS object_key,\n",
@@ -268,9 +283,11 @@
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
         "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
-        "    ROW_NUMBER() OVER (\n",
-        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
-        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -302,10 +319,13 @@
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
         "    -- object rows: latest row of the object across all runs\n",
         "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    -- container rows (no object): open while no later row exists under the same catalog\n",
-        "    -- (same operation for run-wide rows with no catalog)\n",
-        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
-        "      AS is_open_container,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
         "    CASE WHEN is_container = 0 THEN\n",
         "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
         "    END AS object_key,\n",
@@ -353,9 +373,11 @@
         "    ROW_NUMBER() OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type\n",
         "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank,\n",
-        "    ROW_NUMBER() OVER (\n",
-        "      PARTITION BY operation_type, COALESCE(catalog_name, '')\n",
-        "      ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    -- container scopes: run-wide (no catalog) = per operation; catalog-level = per catalog;\n",
+        "    -- schema-level = per schema. Each rank counts every later row in its scope.\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS run_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS catalog_rank,\n",
+        "    ROW_NUMBER() OVER (PARTITION BY operation_type, catalog_name, schema_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS schema_rank,\n",
         "    MAX(CASE WHEN status = 'success' THEN 1 ELSE 0 END) OVER (\n",
         "      PARTITION BY operation_type, catalog_name, schema_name, object_name, object_type) AS object_ever_succeeded,\n",
         "    MIN(start_time) OVER (PARTITION BY run_id) AS run_started,\n",
@@ -387,10 +409,13 @@
         "    CASE WHEN attempt_number > 1 THEN 1 ELSE 0 END AS is_retried,\n",
         "    -- object rows: latest row of the object across all runs\n",
         "    CASE WHEN is_container = 0 AND latest_rank = 1 THEN 1 ELSE 0 END AS is_latest,\n",
-        "    -- container rows (no object): open while no later row exists under the same catalog\n",
-        "    -- (same operation for run-wide rows with no catalog)\n",
-        "    CASE WHEN is_container = 1 AND catalog_rank = 1 AND status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END\n",
-        "      AS is_open_container,\n",
+        "    -- container rows: open while no later row of the same operation exists in their scope\n",
+        "    -- (run-wide: the operation; catalog-level: the catalog; schema-level: the schema)\n",
+        "    CASE WHEN is_container = 1 AND status IN ('failed', 'skipped_permanent') AND\n",
+        "      (CASE WHEN catalog_name IS NULL THEN run_rank\n",
+        "            WHEN COALESCE(schema_name, '') = '' THEN catalog_rank\n",
+        "            ELSE schema_rank END) = 1\n",
+        "    THEN 1 ELSE 0 END AS is_open_container,\n",
         "    CASE WHEN is_container = 0 THEN\n",
         "      CONCAT_WS('|', operation_type, object_type, CONCAT_WS('.', catalog_name, schema_name, object_name))\n",
         "    END AS object_key,\n",
@@ -446,12 +471,14 @@
         "  duration_seconds,\n",
         "  error_message,\n",
         "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "  CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "  -- latest result per table: the table is failing now only if this row is its latest\n",
         "  ROW_NUMBER() OVER (\n",
         "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
         "FROM IDENTIFIER(:audit_table)\n",
-        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t) u \n"
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL'\n",
+        "  AND object_name IS NOT NULL AND object_name <> '') t) u \n"
       ],
       "parameters": [
         {
@@ -492,12 +519,14 @@
         "  duration_seconds,\n",
         "  error_message,\n",
         "  CASE WHEN status = 'failed' THEN 1 ELSE 0 END AS is_failed,\n",
+        "  CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END AS is_failing,\n",
         "  CASE WHEN status = 'success' THEN 1 ELSE 0 END AS is_success,\n",
         "  -- latest result per table: the table is failing now only if this row is its latest\n",
         "  ROW_NUMBER() OVER (\n",
         "    PARTITION BY catalog_name, schema_name, object_name ORDER BY logging_time DESC, end_time DESC, attempt_number DESC, CASE WHEN status IN ('failed', 'skipped_permanent') THEN 1 ELSE 0 END DESC, run_id DESC) AS latest_rank\n",
         "FROM IDENTIFIER(:audit_table)\n",
-        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL') t) u WHERE is_latest = 1 AND status = 'failed'\n"
+        "WHERE operation_type = 'reconciliation' AND object_type <> 'ALL'\n",
+        "  AND object_name IS NOT NULL AND object_name <> '') t) u WHERE is_latest = 1 AND status IN ('failed', 'skipped_permanent')\n"
       ],
       "parameters": [
         {
@@ -1740,12 +1769,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "sum(is_failed)",
-                  "displayName": "Failed"
+                  "displayName": "Failed (excl. skipped_permanent)"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Failed"
+                "title": "Failed (excl. skipped_permanent)"
               }
             }
           },
@@ -1780,12 +1809,12 @@
               "encodings": {
                 "value": {
                   "fieldName": "sum(is_skipped)",
-                  "displayName": "Skipped"
+                  "displayName": "Skipped (incl. skipped_permanent)"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Skipped"
+                "title": "Skipped (incl. skipped_permanent)"
               }
             }
           },
@@ -2156,7 +2185,7 @@
                   },
                   {
                     "fieldName": "sum(is_failed)",
-                    "displayName": "Failed"
+                    "displayName": "Failed (excl. skipped_permanent)"
                   },
                   {
                     "fieldName": "max(run_duration_seconds)",
@@ -3973,8 +4002,8 @@
                   "datasetName": "ds_reconciliation",
                   "fields": [
                     {
-                      "name": "sum(is_failed)",
-                      "expression": "SUM(`is_failed`)"
+                      "name": "sum(is_failing)",
+                      "expression": "SUM(`is_failing`)"
                     }
                   ],
                   "disaggregated": false
@@ -3986,13 +4015,13 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "sum(is_failed)",
-                  "displayName": "Failed results"
+                  "fieldName": "sum(is_failing)",
+                  "displayName": "Failed results (incl. skipped_permanent)"
                 }
               },
               "frame": {
                 "showTitle": true,
-                "title": "Failed results"
+                "title": "Failed results (incl. skipped_permanent)"
               }
             }
           },

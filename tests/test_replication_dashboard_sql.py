@@ -1,4 +1,4 @@
-"""Behavior tests for the dashboard's "latest", "still failing" and container SQL.
+"""Behavior tests for the dashboard's "latest", "still failing", container and reconciliation SQL.
 
 The SQL text is the one in dashboards/replication_monitoring.lvdash.json. Local Spark is
 not available offline (no Java runtime), so the text is run on sqlite3 (stdlib, window
@@ -150,10 +150,46 @@ def _row(run, when, end, op, cat, sch, obj, otype, status, **extra):
 T1, T2, T3 = "2026-01-01 10:00:00", "2026-01-01 11:00:00", "2026-01-01 12:00:00"
 E1, E2 = "2026-01-01 10:00:01", "2026-01-01 11:00:01"
 
+RECON_FAIL = json.dumps(
+    {
+        "reconciliation_mode": "live",
+        "version_fallback_reason": "no table history",
+        "pinned_versions": None,
+        "reconciliation_results": {
+            "row_count_check": {
+                "passed": False,
+                "source_count": 12,
+                "target_count": 10,
+                "difference": 2,
+            },
+            "missing_data_check": {"passed": False, "total_missing_rows": 2},
+            "schema_check": {"passed": True, "mismatch_count": 0},
+        },
+        "failed_checks": ["row_count_check", "missing_data_check"],
+    }
+)
+RECON_OK = json.dumps(
+    {
+        "reconciliation_mode": "version_pinned",
+        "pinned_versions": {"source_version": 7, "target_version": 3},
+        "reconciliation_results": {
+            "row_count_check": {
+                "passed": True,
+                "source_count": 5,
+                "target_count": 5,
+                "difference": 0,
+            },
+            "missing_data_check": {"passed": True, "total_missing_rows": 0},
+            "schema_check": {"passed": True, "mismatch_count": 0},
+        },
+        "failed_checks": [],
+    }
+)
+
 
 def _fixture_rows():
     rows = [
-        # fail then success: resolved
+        # object: fail then success -> resolved
         _row(
             "r1",
             T1,
@@ -167,7 +203,7 @@ def _fixture_rows():
             error_code="TABLE_OR_VIEW_NOT_FOUND",
         ),
         _row("r2", T2, E2, "replication", "c1", "s", "a", "table", "success"),
-        # fail then skipped_permanent: still failing
+        # object: fail then skipped_permanent -> still failing
         _row(
             "r1",
             T1,
@@ -192,7 +228,7 @@ def _fixture_rows():
             "skipped_permanent",
             error_code="TABLE_OR_VIEW_NOT_FOUND",
         ),
-        # catalog container failure, then a success under the same catalog: cleared
+        # catalog container c2 failure, then a later row under c2 -> cleared
         _row(
             "r1",
             T1,
@@ -206,7 +242,7 @@ def _fixture_rows():
             error_message="Replication failed for catalog c2: boom",
         ),
         _row("r2", T2, E2, "replication", "c2", "s", "x", "table", "success"),
-        # catalog container failure with no later row: open
+        # catalog container c3 failure, no later row under c3 -> open
         _row(
             "r1",
             T1,
@@ -219,19 +255,7 @@ def _fixture_rows():
             "failed",
             error_message="Catalog c3 failed",
         ),
-        # run-wide failure (no catalog): open; a later row under another catalog does not clear it
-        _row(
-            "r0",
-            "2026-01-01 09:00:00",
-            "2026-01-01 09:00:01",
-            "uc_replication",
-            None,
-            None,
-            None,
-            "",
-            "failed",
-            error_message="Operation failed: aborted",
-        ),
+        # other operation under c3 does not clear the replication container
         _row(
             "r2",
             "2026-01-01 10:30:00",
@@ -240,6 +264,67 @@ def _fixture_rows():
             "c3",
             "s",
             "z",
+            "table",
+            "success",
+        ),
+        # run-wide backup failure, later row of a different operation -> stays open
+        _row(
+            "r0",
+            "2026-01-01 09:00:00",
+            "2026-01-01 09:00:01",
+            "backup",
+            None,
+            None,
+            None,
+            "",
+            "failed",
+            error_message="Operation failed: aborted",
+        ),
+        # run-wide replication failure, later replication row -> cleared
+        _row(
+            "r0",
+            "2026-01-01 09:00:00",
+            "2026-01-01 09:00:01",
+            "replication",
+            None,
+            None,
+            None,
+            "",
+            "failed",
+            error_message="Replication operation failed: x",
+        ),
+        _row(
+            "r3",
+            "2026-01-02 09:00:00",
+            "2026-01-02 09:00:01",
+            "replication",
+            "c1",
+            "s",
+            "rr",
+            "table",
+            "success",
+        ),
+        # schema container s1 failure; a later row in another schema (s2) of the same catalog -> s1 open
+        _row(
+            "r1",
+            "2026-01-01 09:00:00",
+            "2026-01-01 09:00:00",
+            "replication",
+            "c5",
+            "s1",
+            "",
+            "schema",
+            "failed",
+            error_message="Failed to process schema c5.s1: boom",
+        ),
+        _row(
+            "r1",
+            "2026-01-01 09:00:05",
+            "2026-01-01 09:00:05",
+            "replication",
+            "c5",
+            "s2",
+            "t",
             "table",
             "success",
         ),
@@ -266,7 +351,7 @@ def _fixture_rows():
             "table",
             "success",
         ),
-        # tie on logging_time: the later end_time is the latest (the success), so not still failing
+        # tie on logging_time: the later end_time is the latest (the success)
         _row(
             "r1",
             T3,
@@ -290,42 +375,8 @@ def _fixture_rows():
             "success",
         ),
     ]
-    recon_details_fail = json.dumps(
-        {
-            "reconciliation_mode": "live",
-            "version_fallback_reason": "no table history",
-            "pinned_versions": None,
-            "reconciliation_results": {
-                "row_count_check": {
-                    "passed": False,
-                    "source_count": 12,
-                    "target_count": 10,
-                    "difference": 2,
-                },
-                "missing_data_check": {"passed": False, "total_missing_rows": 2},
-                "schema_check": {"passed": True, "mismatch_count": 0},
-            },
-            "failed_checks": ["row_count_check", "missing_data_check"],
-        }
-    )
-    recon_details_ok = json.dumps(
-        {
-            "reconciliation_mode": "version_pinned",
-            "pinned_versions": {"source_version": 7, "target_version": 3},
-            "reconciliation_results": {
-                "row_count_check": {
-                    "passed": True,
-                    "source_count": 5,
-                    "target_count": 5,
-                    "difference": 0,
-                },
-                "missing_data_check": {"passed": True, "total_missing_rows": 0},
-                "schema_check": {"passed": True, "mismatch_count": 0},
-            },
-            "failed_checks": [],
-        }
-    )
-    # rt1: failed, then success -> not failing now. rt2: success, then failed -> failing now.
+    # reconciliation: rt1 fail then success (resolved); rt2 success then failed (failing now);
+    # rs1 fail then skipped_permanent (still failing); container rows are not tables.
     rows += [
         _row(
             "q1",
@@ -337,7 +388,7 @@ def _fixture_rows():
             "rt1",
             "table",
             "failed",
-            details=recon_details_fail,
+            details=RECON_FAIL,
         ),
         _row(
             "q2",
@@ -349,7 +400,7 @@ def _fixture_rows():
             "rt1",
             "table",
             "success",
-            details=recon_details_ok,
+            details=RECON_OK,
         ),
         _row(
             "q1",
@@ -361,7 +412,7 @@ def _fixture_rows():
             "rt2",
             "table",
             "success",
-            details=recon_details_ok,
+            details=RECON_OK,
         ),
         _row(
             "q2",
@@ -373,7 +424,55 @@ def _fixture_rows():
             "rt2",
             "table",
             "failed",
-            details=recon_details_fail,
+            details=RECON_FAIL,
+        ),
+        _row(
+            "q1",
+            T1,
+            E1,
+            "reconciliation",
+            "aaron_dr",
+            "sch",
+            "rs1",
+            "table",
+            "failed",
+            details=RECON_FAIL,
+        ),
+        _row(
+            "q2",
+            T2,
+            E2,
+            "reconciliation",
+            "aaron_dr",
+            "sch",
+            "rs1",
+            "table",
+            "skipped_permanent",
+            details=RECON_FAIL,
+        ),
+        _row(
+            "q3",
+            T1,
+            E1,
+            "reconciliation",
+            "c9",
+            "",
+            "",
+            "catalog",
+            "failed",
+            error_message="Reconciliation failed for catalog c9",
+        ),
+        _row(
+            "q4",
+            T1,
+            E1,
+            "reconciliation",
+            None,
+            None,
+            None,
+            "",
+            "failed",
+            error_message="Reconciliation operation failed",
         ),
     ]
     return rows
@@ -388,6 +487,13 @@ def datasets():
 @pytest.fixture(scope="module")
 def conn():
     return _connect(_fixture_rows())
+
+
+def _open_containers(datasets, conn):
+    return {
+        (r["operation_type"], r["catalog_name"], r["schema_name"])
+        for r in _run(conn, datasets["ds_container_open"])
+    }
 
 
 def test_all_datasets_run_on_fixture(datasets, conn):
@@ -433,21 +539,24 @@ def test_tie_on_logging_time_uses_later_end_time(datasets, conn):
     assert latest["g"] == "success"
 
 
-def test_container_failure_cleared_by_later_row_under_catalog(datasets, conn):
-    open_ = {
-        (r["operation_type"], r["catalog_name"])
-        for r in _run(conn, datasets["ds_container_open"])
-    }
-    assert ("replication", "c2") not in open_
-    assert ("replication", "c3") in open_
+def test_catalog_container_cleared_by_later_row_under_catalog(datasets, conn):
+    open_ = _open_containers(datasets, conn)
+    assert ("replication", "c2", "") not in open_
+    assert ("replication", "c3", "") in open_
 
 
-def test_run_wide_failure_is_open_and_not_cleared_by_other_catalog_rows(datasets, conn):
-    open_ = {
-        (r["operation_type"], r["catalog_name"])
-        for r in _run(conn, datasets["ds_container_open"])
-    }
-    assert ("uc_replication", None) in open_
+def test_run_wide_failure_cleared_by_later_row_of_same_operation(datasets, conn):
+    open_ = _open_containers(datasets, conn)
+    assert ("replication", None, None) not in open_
+
+
+def test_run_wide_failure_stays_open_until_its_operation_runs_again(datasets, conn):
+    # a later uc_replication row does not clear a backup run-wide failure
+    assert ("backup", None, None) in _open_containers(datasets, conn)
+
+
+def test_schema_container_not_cleared_by_later_row_in_other_schema(datasets, conn):
+    assert ("replication", "c5", "s1") in _open_containers(datasets, conn)
 
 
 def test_container_rows_are_not_object_rows(datasets, conn):
@@ -458,14 +567,38 @@ def test_container_rows_are_not_object_rows(datasets, conn):
 
 
 def test_reconciliation_failing_lists_latest_result_per_table(datasets, conn):
-    failing = _run(conn, datasets["ds_reconciliation_failing"])
-    assert [r["object_name"] for r in failing] == ["rt2"]
-    row = failing[0]
+    failing = {
+        r["object_name"]: r for r in _run(conn, datasets["ds_reconciliation_failing"])
+    }
+    assert "rt1" not in failing  # failed then success
+    assert "rt2" in failing  # success then failed
+    row = failing["rt2"]
     assert row["source_row_count"] == 12
     assert row["target_row_count"] == 10
     assert row["row_count_difference"] == 2
     assert row["missing_rows"] == 2
     assert json.loads(row["failed_checks"]) == ["row_count_check", "missing_data_check"]
+
+
+def test_reconciliation_skipped_permanent_counts_as_failing(datasets, conn):
+    # rs1: failed, then a retry's skipped_permanent row must not hide the table
+    failing = {
+        r["object_name"]: r["status"]
+        for r in _run(conn, datasets["ds_reconciliation_failing"])
+    }
+    assert failing["rs1"] == "skipped_permanent"
+
+
+def test_reconciliation_excludes_container_rows(datasets, conn):
+    names = {r["object_name"] for r in _run(conn, datasets["ds_reconciliation"])}
+    assert "" not in names and None not in names
+    failing = {
+        r["object_name"] for r in _run(conn, datasets["ds_reconciliation_failing"])
+    }
+    assert "" not in failing and None not in failing
+    # the table counter counts tables only
+    tables = {r["full_name"] for r in _run(conn, datasets["ds_reconciliation"])}
+    assert all(t.count(".") == 2 for t in tables)  # catalog.schema.table
 
 
 def test_reconciliation_pinned_versions_extracted(datasets, conn):
@@ -476,6 +609,20 @@ def test_reconciliation_pinned_versions_extracted(datasets, conn):
     assert len(success) == 1
     assert success[0]["pinned_source_version"] == 7
     assert success[0]["pinned_target_version"] == 3
+
+
+def test_where_does_not_reference_a_projection_alias_of_the_same_select(datasets):
+    # Spark rejects WHERE on an alias defined in the same SELECT (sqlite accepts it, so the
+    # sqlite runs above cannot catch this). Check the outer level of every dataset.
+    for name, sql in datasets.items():
+        top = _top_level(sql)
+        where = re.search(r"\bWHERE\b", top)
+        if where is None:
+            continue
+        projection, predicate = top[: where.start()], top[where.end() :]
+        aliases = set(re.findall(r"\bAS\s+(\w+)", projection))
+        referenced = set(re.findall(r"\b\w+\b", predicate))
+        assert not (aliases & referenced), (name, aliases & referenced)
 
 
 def _top_level(sql: str) -> str:
@@ -495,17 +642,3 @@ def _top_level(sql: str) -> str:
                 continue
         out.append(ch if depth == 0 else " ")
     return "".join(out)
-
-
-def test_where_does_not_reference_a_projection_alias_of_the_same_select(datasets):
-    # Spark rejects WHERE on an alias defined in the same SELECT (sqlite accepts it, so the
-    # sqlite runs above cannot catch this). Check the outer level of every dataset.
-    for name, sql in datasets.items():
-        top = _top_level(sql)
-        where = re.search(r"\bWHERE\b", top)
-        if where is None:
-            continue
-        projection, predicate = top[: where.start()], top[where.end() :]
-        aliases = set(re.findall(r"\bAS\s+(\w+)", projection))
-        referenced = set(re.findall(r"\b\w+\b", predicate))
-        assert not (aliases & referenced), (name, aliases & referenced)
