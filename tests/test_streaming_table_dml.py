@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from data_replication.streaming_table_dml import (
     build_delete_sql,
     build_insert_sql,
@@ -88,3 +90,80 @@ class TestColumnsMatch:
         # An unreadable table reports no columns; that must not count as a match.
         assert not columns_match([], [])
         assert not columns_match([], ["a"])
+
+
+# ---------- review hardening: probes, column types, filter guard ----------
+
+from data_replication.streaming_table_dml import (  # noqa: E402
+    build_nonempty_probe_sql,
+    column_type_problems,
+    validate_filter_expression,
+)
+
+
+class TestNonEmptyProbe:
+    def test_one_row_probe(self):
+        assert build_nonempty_probe_sql(SRC) == f"SELECT 1 FROM {SRC} LIMIT 1"
+
+
+class TestColumnTypeProblems:
+    def _c(self, name, type_="bigint", nullable=True):
+        return {"name": name, "type": type_, "nullable": nullable}
+
+    def test_identical_types_and_nullability_pass(self):
+        assert column_type_problems([self._c("a")], [self._c("a")]) == []
+
+    def test_names_compared_case_insensitively(self):
+        assert column_type_problems([self._c("A")], [self._c("a")]) == []
+
+    def test_type_mismatch_reported(self):
+        problems = column_type_problems(
+            [self._c("amount", "decimal(10,2)")], [self._c("amount", "string")]
+        )
+        assert len(problems) == 1
+        assert "amount" in problems[0] and "decimal(10,2)" in problems[0]
+
+    def test_nullable_source_into_not_null_target_rejected(self):
+        problems = column_type_problems(
+            [self._c("a", nullable=True)], [self._c("a", nullable=False)]
+        )
+        assert problems and "NOT NULL" in problems[0]
+
+    def test_not_null_source_into_nullable_target_allowed(self):
+        assert (
+            column_type_problems(
+                [self._c("a", nullable=False)], [self._c("a", nullable=True)]
+            )
+            == []
+        )
+
+
+class TestFilterGuard:
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "a > 1",
+            "region = 'a;b'",
+            "x IN (1, 2) AND y IS NOT NULL",
+            "a IN (SELECT id FROM t WHERE id > 0 ORDER BY id LIMIT 1)",
+            "-- trailing comment only",
+        ],
+    )
+    def test_accepts_plain_predicates(self, expr):
+        validate_filter_expression(expr)
+
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "a = 1; DROP TABLE x",
+            "a = 1)",
+            "a = 1 UNION SELECT 2",
+            "a = 1 intersect select 2",
+            "a = 1 EXCEPT SELECT 2",
+            "a = 1 LIMIT 5",
+            "a = 1 order by a",
+        ],
+    )
+    def test_rejects_statement_level_constructs(self, expr):
+        with pytest.raises(ValueError):
+            validate_filter_expression(expr)

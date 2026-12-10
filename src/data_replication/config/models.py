@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from data_replication.streaming_table_dml import validate_filter_expression
 from data_replication.utils import merge_models_recursive, recursive_substitute
 
 
@@ -276,14 +277,18 @@ class StreamingTableDmlConfig(BaseModel):
     filter_expression: Optional[str] = None
     use_intermediate: Optional[bool] = False
     source: Optional[StreamingTableDmlSource] = StreamingTableDmlSource.SHARED
+    # Full replace (no filter) of an empty source is refused unless this is true.
+    allow_empty_source: Optional[bool] = False
 
     @field_validator("filter_expression")
     @classmethod
     def normalize_filter_expression(cls, v):
-        """Blank filter means no filter."""
+        """Blank filter means no filter; otherwise it must be a single predicate."""
         if v is None or not v.strip():
             return None
-        return v.strip()
+        v = v.strip()
+        validate_filter_expression(v)
+        return v
 
 
 class ReplicationConfig(BaseModel):

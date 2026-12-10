@@ -253,8 +253,9 @@ replication_config:
     # Optional: DELETE the target rows (all rows, or those matching filter_expression) before the INSERT. default is true.
     # false makes the run INSERT-only, so re-runs append the same rows again.
     delete_before_insert: true
-    # Optional: SQL predicate applied to the DELETE, the INSERT and the intermediate copy. Checked on both sides before any DML
-    # (plan analysis only). Embedded inside parentheses; string literals are fine. default is null (replace the whole table).
+    # Optional: a single SQL predicate applied to the DELETE, the INSERT and the intermediate copy. Checked on both sides before any DML
+    # (plan analysis only). Rejected at load: ';', unbalanced parentheses, top-level UNION/INTERSECT/EXCEPT/LIMIT/ORDER. Use deterministic
+    # predicates (a current_date() filter can select different rows for the DELETE and the INSERT). default is null (replace the whole table).
     filter_expression: null
     # Optional: stage the shared rows in intermediate_catalog.<schema>.<table> first and INSERT from that copy. Requires intermediate_catalog.
     # default is false.
@@ -262,6 +263,9 @@ replication_config:
     # Optional: shared (read the shared ST) or intermediate (replay the staged copy without reading the share; needs an earlier
     # use_intermediate run, e.g. after a target full refresh). default is shared.
     source: shared
+    # Optional: allow a full replace (no filter_expression) from an empty source. default is false: an empty source is refused
+    # before the DELETE, because the target would be emptied and the run would still report success. Set true only when that is intended.
+    allow_empty_source: false
 
   # External table specific configurations start here: ------------------------
   # Optional: whether to replicate external tables as managed tables on target. default is false.

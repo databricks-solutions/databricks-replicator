@@ -48,6 +48,10 @@ def _dml_provider(
     inserted=5,
     target_rows=5,
     identity_columns=(),
+    src_meta=None,
+    tgt_meta=None,
+    source_empty=False,
+    commit_error=None,
 ):
     """Provider wired for the DML path; returns (provider, statement log)."""
     p = make_provider()
@@ -57,6 +61,15 @@ def _dml_provider(
     p.db_ops.get_table_fields.side_effect = lambda t: (
         list(tgt_cols) if t == TGT else list(src_cols)
     )
+
+    def meta_for(cols):
+        return [{"name": c, "type": "bigint", "nullable": True} for c in cols]
+
+    p.db_ops.get_table_columns.side_effect = lambda t: (
+        list(tgt_meta if tgt_meta is not None else meta_for(tgt_cols))
+        if t == TGT
+        else list(src_meta if src_meta is not None else meta_for(src_cols))
+    )
     commits = {
         INTER: {
             "version": 3,
@@ -65,7 +78,13 @@ def _dml_provider(
         },
         TGT: {"version": 12, "operation": "WRITE", "num_output_rows": None},
     }
-    p.db_ops.get_latest_commit.side_effect = lambda t: commits.get(t)
+
+    def latest_commit(t):
+        if commit_error:
+            raise RuntimeError(commit_error)
+        return commits.get(t)
+
+    p.db_ops.get_latest_commit.side_effect = latest_commit
     p.db_ops.get_identity_columns_without_explicit_insert.return_value = list(
         identity_columns
     )
@@ -83,6 +102,8 @@ def _dml_provider(
             return _Result(
                 [_Row(num_affected_rows=inserted, num_inserted_rows=inserted)]
             )
+        if statement.startswith("SELECT 1 FROM"):
+            return _Result([] if source_empty else [_Row(**{"1": 1})])
         if "count(*)" in statement:
             return _Result([_Row(n=target_rows)])
         return _Result()
@@ -199,9 +220,11 @@ class TestDmlSuccess:
         # Engines that report no counts must not leak objects into the details.
         def sql(statement):
             log.append(statement)
-            return (
-                _Result([_Row()]) if statement.startswith(DML_PREFIXES) else _Result()
-            )
+            if statement.startswith(DML_PREFIXES):
+                return _Result([_Row()])
+            if statement.startswith("SELECT 1 FROM"):
+                return _Result([_Row(**{"1": 1})])
+            return _Result()
 
         p.spark.sql.side_effect = sql
         [r] = p._replicate_table("s", _dml())
@@ -402,3 +425,115 @@ class TestIdentityGuard:
         [r] = p._replicate_table("s", _dml())
         assert r.details["intermediate_table"] is None
         assert r.details["intermediate_catalog"] == "inter"
+
+
+# ---------- review hardening ----------
+
+
+class TestTypeAndNullabilityPrecheck:
+    def test_type_mismatch_fails_before_delete(self):
+        p, log = _dml_provider(
+            src_meta=[
+                {"name": "a", "type": "bigint", "nullable": True},
+                {"name": "b", "type": "decimal(10,2)", "nullable": True},
+            ],
+            tgt_meta=[
+                {"name": "a", "type": "bigint", "nullable": True},
+                {"name": "b", "type": "string", "nullable": True},
+            ],
+        )
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert "decimal(10,2)" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_nullable_source_into_not_null_target_fails(self):
+        p, log = _dml_provider(
+            tgt_meta=[
+                {"name": "a", "type": "bigint", "nullable": False},
+                {"name": "b", "type": "bigint", "nullable": True},
+            ],
+        )
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed" and "NOT NULL" in r.error_message
+        assert _dml_statements(log) == []
+
+
+class TestEmptySourceGuard:
+    def test_empty_shared_source_refused_before_delete(self):
+        p, log = _dml_provider(source_empty=True)
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert "is empty" in r.error_message and "allow_empty_source" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_allow_empty_source_permits_full_replace_to_empty(self):
+        p, log = _dml_provider(source_empty=True)
+        [r] = p._replicate_table("s", _dml(allow_empty_source=True))
+        assert r.status == "success"
+        assert f"DELETE FROM {TGT}" in _dml_statements(log)
+
+    def test_filtered_replace_not_subject_to_empty_guard(self):
+        # A filter can legitimately select nothing; only full replaces are guarded.
+        p, log = _dml_provider(source_empty=True)
+        [r] = p._replicate_table("s", _dml(filter_expression="a > 1"))
+        assert r.status == "success"
+        assert not any(q.startswith("SELECT 1 FROM") for q in log)
+
+    def test_staged_empty_source_refused_before_stage_overwrites_copy(self):
+        p, log = _dml_provider(source_empty=True)
+        [r] = p._replicate_table("s", _dml(use_intermediate=True))
+        assert r.status == "failed"
+        assert not any(q.startswith("CREATE OR REPLACE") for q in log)
+        assert _dml_statements(log) == []
+
+
+class TestFailureAfterDelete:
+    def test_insert_failure_reports_possibly_missing_rows(self):
+        p, log = _dml_provider(fail=lambda s, _log: s.startswith("INSERT"))
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["delete_committed"] is True
+        assert r.details["deleted_rows"] == 3
+        assert "may be missing" in r.error_message
+        assert "may be missing" in r.details["target_state"]
+
+    def test_failure_before_delete_is_not_flagged(self):
+        p, _ = _dml_provider(fail=lambda s, _log: s.startswith("DELETE"))
+        [r] = p._replicate_table("s", _dml(max_attempts=1))
+        assert r.status == "failed"
+        assert r.details["delete_committed"] is False
+        assert "may be missing" not in r.error_message
+
+    def test_insert_only_run_is_never_retried(self):
+        # A committed INSERT whose client-side collect() raises must not be re-inserted.
+        p, log = _dml_provider(fail=lambda s, _log: s.startswith("INSERT"))
+        [r] = p._replicate_table("s", _dml(max_attempts=3, delete_before_insert=False))
+        assert r.status == "failed"
+        assert r.attempt_number == 1 and r.max_attempts == 1
+        assert len([q for q in log if q.startswith("INSERT")]) == 1
+
+
+class TestCommitReadsAreBestEffort:
+    def test_commit_lookup_failure_does_not_fail_committed_run(self):
+        p, log = _dml_provider(commit_error="history unavailable")
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "success"
+        assert r.details["target_version"] is None
+        assert r.details["target_operation"] is None
+
+
+class TestReplayRoutesBeforeSharedChecks:
+    def test_replay_succeeds_when_shared_source_is_gone(self):
+        p, log = _dml_provider(missing=(SRC,))
+        [r] = p._replicate_table("s", _dml(source="intermediate"))
+        assert r.status == "success"
+        assert not any(SRC in q for q in log)
+        shared_type_checks = [
+            c for c in p.db_ops.get_table_type.call_args_list if c.args[0] == SRC
+        ]
+        assert shared_type_checks == []
+        assert p.db_ops.get_table_fields.call_args_list
+        assert all(c.args[0] != SRC for c in p.db_ops.get_table_fields.call_args_list)

@@ -6,9 +6,12 @@ its own line (so a trailing ``--`` comment cannot swallow the closing paren) and
 is validated by a ``LIMIT 0`` probe before any DML runs, never parsed here.
 """
 
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional
 
-from .sql_utils import quote_identifier
+from .sql_utils import _tokenize, quote_identifier
+
+# Keywords that make a filter a statement or a set operation, not a predicate.
+_REJECTED_FILTER_WORDS = ("UNION", "INTERSECT", "EXCEPT", "LIMIT", "ORDER")
 
 
 def column_list(columns: Iterable[str]) -> str:
@@ -73,3 +76,61 @@ def columns_match(source_columns: List[str], target_columns: List[str]) -> bool:
     return sorted(c.lower() for c in source_columns) == sorted(
         c.lower() for c in target_columns
     )
+
+
+def validate_filter_expression(expression: str) -> None:
+    """Reject filter text that is not a single predicate. Raises ValueError.
+
+    Uses the shared tokenizer, so semicolons and keywords inside string literals,
+    quoted identifiers and comments are ignored. This is a guard, not a parser:
+    the server-side LIMIT 0 probe still decides whether the predicate is valid.
+    """
+    depth = 0
+    for token in _tokenize(expression):
+        if not token.significant:
+            continue
+        if token.kind == "punct":
+            if token.text == ";":
+                raise ValueError("filter_expression must not contain ';'")
+            if token.text == "(":
+                depth += 1
+            elif token.text == ")":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError("filter_expression has an unbalanced ')'")
+        elif depth == 0 and token.is_word(*_REJECTED_FILTER_WORDS):
+            raise ValueError(
+                f"filter_expression must be a single predicate, not {token.text.upper()}"
+            )
+    if depth != 0:
+        raise ValueError("filter_expression has an unbalanced '('")
+
+
+def build_nonempty_probe_sql(table: str) -> str:
+    """Cheap check that a table has at least one row (stops after one row)."""
+    return f"SELECT 1 FROM {table} LIMIT 1"
+
+
+def column_type_problems(
+    source_columns: List[Dict], target_columns: List[Dict]
+) -> List[str]:
+    """Type and nullability differences that would make the INSERT fail or change data.
+
+    Columns are matched by lower-cased name and must have identical type strings
+    (conservative: no implicit casts). A nullable source column cannot go into a
+    NOT NULL target column. Each column dict has ``name``, ``type``, ``nullable``.
+    """
+    target_by_name = {c["name"].lower(): c for c in target_columns}
+    problems = []
+    for src in source_columns:
+        tgt = target_by_name.get(src["name"].lower())
+        if tgt is None:
+            problems.append(f"{src['name']} is missing on the target")
+            continue
+        if src["type"].lower() != tgt["type"].lower():
+            problems.append(
+                f"{src['name']}: source type {src['type']} != target type {tgt['type']}"
+            )
+        if src["nullable"] and not tgt["nullable"]:
+            problems.append(f"{src['name']}: nullable in source but NOT NULL on target")
+    return problems

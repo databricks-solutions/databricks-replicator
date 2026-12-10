@@ -396,3 +396,12 @@ def test_st_dml_nested_settings_merge_field_by_field():
     assert merged.streaming_table_replication_mode == StreamingTableReplicationMode.DML
     assert merged.streaming_table_dml.delete_before_insert is False
     assert merged.streaming_table_dml.filter_expression == "a > 1"
+
+
+def test_st_dml_allow_empty_source_defaults_false():
+    assert StreamingTableDmlConfig().allow_empty_source is False
+
+
+def test_st_dml_filter_guard_runs_at_config_level():
+    with pytest.raises(ValidationError):
+        StreamingTableDmlConfig(filter_expression="a = 1; DROP TABLE x")

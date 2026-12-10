@@ -218,3 +218,19 @@ class TestIdentityColumns:
         spark.table.return_value.schema.fields = [always, by_default, plain]
         assert o.get_identity_columns_without_explicit_insert("c.s.t") == ["id"]
         spark.table.assert_called_once_with("`c`.`s`.`t`")
+
+
+class TestTableColumns:
+    def test_name_type_and_nullability(self, ops):
+        o, spark = ops
+        f1 = MagicMock(nullable=False)
+        f1.name = "id"
+        f1.dataType.simpleString.return_value = "bigint"
+        f2 = MagicMock(nullable=True)
+        f2.name = "amount"
+        f2.dataType.simpleString.return_value = "decimal(10,2)"
+        spark.table.return_value.schema.fields = [f1, f2]
+        assert o.get_table_columns("c.s.t") == [
+            {"name": "id", "type": "bigint", "nullable": False},
+            {"name": "amount", "type": "decimal(10,2)", "nullable": True},
+        ]

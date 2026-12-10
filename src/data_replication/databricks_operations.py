@@ -574,6 +574,18 @@ class DatabricksOperations:
             "num_output_rows": int(output_rows) if output_rows is not None else None,
         }
 
+    def get_table_columns(self, table_name: str) -> List[dict]:
+        """Column name, type string and nullability from the plan (no data read)."""
+        fields = self.spark.table(quote_table_name(table_name)).schema.fields
+        return [
+            {
+                "name": f.name,
+                "type": f.dataType.simpleString(),
+                "nullable": bool(f.nullable),
+            }
+            for f in fields
+        ]
+
     def get_identity_columns_without_explicit_insert(
         self, table_name: str
     ) -> List[str]:
