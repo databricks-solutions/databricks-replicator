@@ -34,6 +34,8 @@ if parent_folder not in sys.path:
     sys.path.append(parent_folder)
 
 import uuid
+from dataclasses import dataclass, field
+from typing import List, Optional
 
 from databricks.sdk import WorkspaceClient
 
@@ -49,6 +51,26 @@ from data_replication.utils import (
     unwrap_retry_error,
     validate_spark_session,
 )
+
+
+@dataclass
+class RunOutcome:
+    """What a run did, for callers that need more than the exit code.
+
+    ``failed_phases`` lists the operations (backup, replication, reconciliation)
+    whose runner reported at least one failed object. The CLI exit code does not
+    reflect these by design; per-object failures are in the audit table.
+    """
+
+    exit_code: int = 0
+    run_id: Optional[str] = None
+    audit_table: Optional[str] = None
+    failed_phases: List[str] = field(default_factory=list)
+
+    @property
+    def failed(self) -> bool:
+        """True if the run hit a non-zero exit or any object failed."""
+        return self.exit_code != 0 or bool(self.failed_phases)
 
 
 def create_logger(config) -> DataReplicationLogger:
@@ -192,8 +214,21 @@ def run_reconciliation(
     return 0
 
 
-def main():
-    """Main entry point for data replication system."""
+def main(argv: Optional[List[str]] = None, outcome: Optional[RunOutcome] = None) -> int:
+    """Main entry point for data replication system.
+
+    Args:
+        argv: CLI arguments without the program name. ``None`` reads sys.argv.
+        outcome: Optional object that is filled in with the run id, audit table
+            and failed phases. ``data_replication.run`` uses it to raise on
+            failures; the CLI does not need it.
+
+    Returns:
+        0 on success (including when individual objects failed; see
+        ``RunOutcome.failed_phases``), 1 on argument, configuration or
+        unexpected errors.
+    """
+    outcome = outcome if outcome is not None else RunOutcome()
     try:
         # Parse and validate arguments
         (
@@ -203,7 +238,7 @@ def main():
             table_types_override,
             volume_types_override,
             config_path,
-        ) = parse_and_validate_args()
+        ) = parse_and_validate_args(argv)
     except (ValueError, FileNotFoundError) as e:
         print(f"Argument validation error: {e}", file=sys.stderr)
         return 1
@@ -244,6 +279,7 @@ def main():
             env_path=getattr(args, "env_path", None),
         )
         logger = create_logger(config)
+        outcome.audit_table = config.audit_config.audit_table
 
         logger.info(f"Loaded configuration from {config_path}")
 
@@ -262,6 +298,7 @@ def main():
         run_id = str(uuid.uuid4())
         if args.run_id:
             run_id = args.run_id
+        outcome.run_id = run_id
 
         profile = getattr(args, "profile", None)
         w = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
@@ -324,7 +361,8 @@ def main():
                     f"Running backup operations for {len(backup_catalogs)} catalogs"
                 )
 
-                run_backup(config, logger, logging_spark, run_id, w)
+                if run_backup(config, logger, logging_spark, run_id, w):
+                    outcome.failed_phases.append("backup")
                 logger.info(f"Backup Ends {'-' * 60}")
             elif "backup" in operations:
                 logger.info("Backup disabled or No catalogs configured for backup")
@@ -358,7 +396,8 @@ def main():
                     f"{len(replication_catalogs)} catalogs"
                 )
 
-                run_replication(config, logger, logging_spark, run_id, w)
+                if run_replication(config, logger, logging_spark, run_id, w):
+                    outcome.failed_phases.append("replication")
                 logger.info(f"Replication Ends {'-' * 60}")
             elif "replication" in operations:
                 logger.info(
@@ -380,7 +419,8 @@ def main():
                     f"{len(reconciliation_catalogs)} catalogs"
                 )
 
-                run_reconciliation(config, logger, logging_spark, run_id, w)
+                if run_reconciliation(config, logger, logging_spark, run_id, w):
+                    outcome.failed_phases.append("reconciliation")
                 logger.info(f"Reconciliation Ends {'-' * 60}")
             elif "reconciliation" in operations:
                 logger.info(
@@ -390,6 +430,7 @@ def main():
         logger.info(
             f"All Operations Ends. Check log with run_id {run_id} in {config.audit_config.audit_table} at {logging_workspace_url} {'-' * 30}"
         )
+        return 0
 
     except ConfigurationError as e:
         logger.error(f"Configuration error: {e}")
@@ -400,4 +441,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

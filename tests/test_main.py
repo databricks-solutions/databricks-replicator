@@ -366,6 +366,43 @@ def test_main_runner_configuration_error_returns_1():
     mm["logger"].return_value.error.assert_called_with("Configuration error: wrong ws")
 
 
+# ---------- programmatic API: argv and RunOutcome ----------
+
+
+def test_main_parses_explicit_argv():
+    with _Main(["all"], _config()) as mm:
+        m.main(["c.yaml", "-o", "all"])
+    mm["parse"].assert_called_once_with(["c.yaml", "-o", "all"])
+
+
+def test_main_records_run_id_and_audit_table_in_outcome():
+    outcome = m.RunOutcome()
+    with _Main(["replication"], _config(), _args(run_id="fixed")):
+        assert m.main(outcome=outcome) == 0
+    assert outcome.run_id == "fixed"
+    assert outcome.audit_table == "c.s.t"
+    assert outcome.failed_phases == []
+
+
+@pytest.mark.parametrize("phase", ["backup", "replication", "reconciliation"])
+def test_main_failed_objects_are_recorded_but_exit_code_stays_0(phase):
+    cats = [_cat("c1", backup=True, replication=True, reconciliation=True)]
+    outcome = m.RunOutcome()
+    with _Main([phase], _config(catalogs=cats)) as mm:
+        mm[phase].return_value = 1  # runner reports failed objects
+        assert m.main(outcome=outcome) == 0  # CLI exit semantics unchanged
+    assert outcome.failed_phases == [phase]
+
+
+def test_main_generated_run_id_is_recorded():
+    outcome = m.RunOutcome()
+    cats = [_cat("c1", replication=True)]
+    with _Main(["replication"], _config(catalogs=cats)) as mm:
+        m.main(outcome=outcome)
+    assert outcome.run_id
+    assert mm["replication"].call_args[0][3] == outcome.run_id
+
+
 # ---------- cli/main.py wrapper ----------
 
 
