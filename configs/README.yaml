@@ -241,6 +241,27 @@ replication_config:
   # Optional: catalog created from dpm dlt backing table share. default to __replication_internal_dpm_<catalog_name>_from_<source_databricks_connect_config.name>_shared
   dpm_backing_table_catalog: "__replication_internal_dpm_catalog_example_from_azure_shared"
   # Streaming table specific configurations end here: ------------------------
+  # Optional: how a streaming table is replicated into an existing target streaming table. default is backing_table_clone.
+  #   backing_table_clone: deep clone of the ST's backing table (needs the backing table / DPM shares). Unchanged default.
+  #   dml: DELETE + INSERT into the existing target ST from the shared ST itself (no backing table shares). The target must already exist as a
+  #        streaming table (it is never created or replaced) and the column lists must match exactly; enforce_schema has no effect here.
+  #        Checks run before any DML. Also settable with --st-replication-mode.
+  #        See docs/config_features.md (Streaming Table DML Mode) for the downstream skipChangeCommits and full refresh warnings.
+  streaming_table_replication_mode: backing_table_clone
+  # Optional: options for streaming_table_replication_mode: dml. Each field inherits from upper levels.
+  streaming_table_dml:
+    # Optional: DELETE the target rows (all rows, or those matching filter_expression) before the INSERT. default is true.
+    # false makes the run INSERT-only, so re-runs append the same rows again.
+    delete_before_insert: true
+    # Optional: SQL predicate applied to the DELETE, the INSERT and the intermediate copy. Checked on both sides before any DML
+    # (plan analysis only). Embedded inside parentheses; string literals are fine. default is null (replace the whole table).
+    filter_expression: null
+    # Optional: stage the shared rows in intermediate_catalog.<schema>.<table> first and INSERT from that copy. Requires intermediate_catalog.
+    # default is false.
+    use_intermediate: false
+    # Optional: shared (read the shared ST) or intermediate (replay the staged copy without reading the share; needs an earlier
+    # use_intermediate run, e.g. after a target full refresh). default is shared.
+    source: shared
 
   # External table specific configurations start here: ------------------------
   # Optional: whether to replicate external tables as managed tables on target. default is false.
