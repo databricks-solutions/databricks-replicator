@@ -79,6 +79,20 @@ class PredictiveOptimizationCheck(str, Enum):
     FAIL = "fail"
 
 
+class StreamingTableReplicationMode(str, Enum):
+    """How a streaming table is replicated into an existing target streaming table."""
+
+    BACKING_TABLE_CLONE = "backing_table_clone"
+    DML = "dml"
+
+
+class StreamingTableDmlSource(str, Enum):
+    """Where the DML mode reads the rows it inserts from."""
+
+    SHARED = "shared"
+    INTERMEDIATE = "intermediate"
+
+
 class UCObjectType(str, Enum):
     """Enumeration of Unity Catalog object types for replication."""
 
@@ -249,6 +263,29 @@ class BackupConfig(BaseModel):
         return v.lower() if v else v
 
 
+class StreamingTableDmlConfig(BaseModel):
+    """Options for ``streaming_table_replication_mode: dml``.
+
+    Cross-field rules (e.g. ``source: intermediate`` needs an intermediate catalog)
+    are checked by the provider before any DML, not here: merged configs are
+    built from partial levels and must not fail on a field inherited from above.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    delete_before_insert: Optional[bool] = True
+    filter_expression: Optional[str] = None
+    use_intermediate: Optional[bool] = False
+    source: Optional[StreamingTableDmlSource] = StreamingTableDmlSource.SHARED
+
+    @field_validator("filter_expression")
+    @classmethod
+    def normalize_filter_expression(cls, v):
+        """Blank filter means no filter."""
+        if v is None or not v.strip():
+            return None
+        return v.strip()
+
+
 class ReplicationConfig(BaseModel):
     """Configuration for replication operations."""
 
@@ -278,6 +315,10 @@ class ReplicationConfig(BaseModel):
     create_or_replace_view: Optional[bool] = True
     create_or_replace_materialized_view: Optional[bool] = True
     create_or_replace_streaming_table: Optional[bool] = False
+    streaming_table_replication_mode: Optional[StreamingTableReplicationMode] = (
+        StreamingTableReplicationMode.BACKING_TABLE_CLONE
+    )
+    streaming_table_dml: Optional[StreamingTableDmlConfig] = None
     create_or_replace_function: Optional[bool] = True
     catalog_reference_mapping: Optional[Dict[str, str]] = Field(
         default=None,

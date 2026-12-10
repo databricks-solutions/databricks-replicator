@@ -18,6 +18,9 @@ from data_replication.config.models import (
     ReplicationSystemConfig,
     SecretConfig,
     StorageCredentialConfig,
+    StreamingTableDmlConfig,
+    StreamingTableDmlSource,
+    StreamingTableReplicationMode,
     TableConfig,
     TableType,
     TargetCatalogConfig,
@@ -25,6 +28,7 @@ from data_replication.config.models import (
     VolumeFilesReplicationConfig,
     VolumeType,
 )
+from data_replication.utils import merge_models_recursive
 
 # ---------- Enums ----------
 
@@ -337,3 +341,58 @@ def test_replication_system_config_rejects_unknown_field():
 def test_external_location_config_rejects_extras():
     with pytest.raises(ValidationError):
         ExternalLocationConfig(bogus=True)
+
+
+# ---------- streaming table DML mode ----------
+
+
+def test_st_mode_defaults_to_backing_table_clone():
+    cfg = ReplicationConfig(enabled=True)
+    assert (
+        cfg.streaming_table_replication_mode
+        == StreamingTableReplicationMode.BACKING_TABLE_CLONE
+    )
+    assert cfg.streaming_table_dml is None
+
+
+def test_st_mode_accepts_dml_and_rejects_unknown():
+    cfg = ReplicationConfig(streaming_table_replication_mode="dml")
+    assert cfg.streaming_table_replication_mode == StreamingTableReplicationMode.DML
+    with pytest.raises(ValidationError):
+        ReplicationConfig(streaming_table_replication_mode="merge")
+
+
+def test_st_dml_defaults():
+    dml = StreamingTableDmlConfig()
+    assert dml.delete_before_insert is True
+    assert dml.filter_expression is None
+    assert dml.use_intermediate is False
+    assert dml.source == StreamingTableDmlSource.SHARED
+
+
+def test_st_dml_blank_filter_is_none_and_stripped():
+    assert StreamingTableDmlConfig(filter_expression="   ").filter_expression is None
+    assert (
+        StreamingTableDmlConfig(filter_expression=" a > 1 ").filter_expression
+        == "a > 1"
+    )
+
+
+def test_st_dml_rejects_unknown_source_and_extra_keys():
+    with pytest.raises(ValidationError):
+        StreamingTableDmlConfig(source="elsewhere")
+    with pytest.raises(ValidationError):
+        StreamingTableDmlConfig(delete_rows=True)
+
+
+def test_st_dml_nested_settings_merge_field_by_field():
+    # A catalog-level filter must not reset a system-level delete_before_insert.
+    base = ReplicationConfig(
+        streaming_table_replication_mode="dml",
+        streaming_table_dml={"delete_before_insert": False},
+    )
+    update = ReplicationConfig(streaming_table_dml={"filter_expression": "a > 1"})
+    merged = merge_models_recursive(base, update)
+    assert merged.streaming_table_replication_mode == StreamingTableReplicationMode.DML
+    assert merged.streaming_table_dml.delete_before_insert is False
+    assert merged.streaming_table_dml.filter_expression == "a > 1"
