@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -437,3 +438,41 @@ def test_cli_main_import_error_returns_1(capsys):
     with patch.object(builtins, "__import__", side_effect=fake_import):
         assert cli.main() == 1
     assert "no module" in capsys.readouterr().err
+
+
+# ---------- __main__ exit codes (python -m data_replication.main) ----------
+
+
+def _run_main_as_script(monkeypatch, parse_side_effect=None, parse_return=None):
+    import runpy
+
+    monkeypatch.setattr(sys, "path", list(sys.path))  # module-level code appends
+    kwargs = {}
+    if parse_side_effect is not None:
+        kwargs["side_effect"] = parse_side_effect
+    else:
+        kwargs["return_value"] = parse_return
+    config = _config()  # has audit_config etc. that main reads after loading
+    with (
+        patch("data_replication.cli.args.parse_and_validate_args", **kwargs),
+        patch(
+            "data_replication.config.loader.ConfigLoader.load_from_file",
+            return_value=config,
+        ),
+    ):
+        runpy.run_path(m.__file__, run_name="__main__")
+
+
+def test_main_script_exits_1_on_argument_error(monkeypatch):
+    with pytest.raises(SystemExit) as info:
+        _run_main_as_script(monkeypatch, parse_side_effect=ValueError("bad arg"))
+    assert info.value.code == 1
+
+
+def test_main_script_exits_0_on_success(monkeypatch):
+    args = _args(validate_only=True)
+    with pytest.raises(SystemExit) as info:
+        _run_main_as_script(
+            monkeypatch, parse_return=(args, ["all"], None, None, None, "c.yaml")
+        )
+    assert info.value.code == 0

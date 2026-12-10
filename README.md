@@ -246,7 +246,7 @@ data-replicator configs/cross_metastore/volume_defaults.yaml --target-catalogs a
 data-replicator configs/cross_metastore/volume_defaults.yaml --target-catalogs aaron_replication --target-schemas bronze_1,silver_1 --target-volumes raw
 ```
 
-6. Deploy - the tool can be deployed as Workflow Job using DAB. Check example job in <a href=./resources>resources</a> folder
+6. Deploy - the tool can be deployed as Workflow Job using DAB. Check example job in <a href=./resources>resources</a> folder. The `spark_python_task` jobs fail on argument, configuration or unexpected errors and skip dependent tasks; per-object failures are recorded in the audit table and do not fail the task.
 ```bash
 databricks bundle validate
 databricks bundle deploy
@@ -256,7 +256,8 @@ databricks bundle deploy
 
 The replicator can run inside a Databricks notebook, from a job, or from any Python program, without the CLI.
 
-- **Notebook:** <a href=./notebooks/run_replicator.py>notebooks/run_replicator.py</a> is a notebook with widgets for `config_path`, `operation`, `target_catalogs`, `target_schemas`, `target_tables`, `uc_object_types`, `table_types`, `concurrency`, `run_id`, `environment` and `profile`. Import this repo as a Git folder or copy it to the workspace, keep `notebooks/` and `src/` side by side, and attach a serverless notebook with environment version 5. On success the notebook exits with a JSON summary (`run_id`, `audit_table`, `exit_code`, `failed_phases`). On failure it raises, so the cell and any job run show as failed.
+- **Notebook:** <a href=./notebooks/run_replicator.py>notebooks/run_replicator.py</a> is a notebook with widgets for `config_path`, `operation`, `target_catalogs`, `target_schemas`, `target_tables`, `uc_object_types`, `table_types`, `concurrency`, `run_id`, `environment` and `profile`. Import this repo as a Git folder or copy it to the workspace, keep `notebooks/` and `src/` side by side, and attach a serverless notebook with environment version 5. On success the notebook exits with a JSON summary (`run_id`, `audit_table`, `exit_code`, `failed_phases`, and `object_status_counts` when the audit table is readable from the notebook's workspace). On failure it raises, so the cell and any job run show as failed.
+- **Classic clusters are not supported yet.** The notebook and `run()` use Databricks Connect sessions, so run them on serverless (environment version 5). Reusing an attached classic cluster session is deferred.
 - **Job:** <a href=./resources/uc_replication_notebook.job.yml>resources/uc_replication_notebook.job.yml</a> is an optional `notebook_task` variant of the `spark_python_task` job. Job parameters are passed to the notebook as widget values.
 - **Python:**
 ```python
@@ -278,7 +279,7 @@ except ReplicationRunError as err:
 
 **What counts as a failure.** With `raise_on_failure=True` (the default) `run()` raises `ReplicationRunError` when the run did not complete (configuration, argument or connection error, or an unexpected exception) **or** when any object failed in any operation. Per-object failures are recorded in the audit table. Pass `raise_on_failure=False` to get the `RunOutcome` (`exit_code`, `failed_phases`, `audit_table`, `run_id`) back and decide yourself.
 
-The CLI is unchanged on this point: it still exits 0 when individual objects fail, and exits non-zero only when the run itself did not complete. Check the audit table or run summary for per-object results.
+The CLI exit codes change only for run-level errors. Per-object failures still exit 0 (the CLI and `main()` return 0, so a `spark_python_task` job shows success); check the audit table or run summary for per-object results. Argument, configuration and unexpected errors now exit non-zero (`main()` returns 1, and `python -m data_replication.main` exits 1 or 2 for a bad argument), so the DAB `spark_python_task` jobs fail on those. In `resources/data_replication.job.yml` a failed task also skips its dependent tasks (`replication` after `backup`, `reconciliation` after `replication`). `data_replication.run()` raises on per-object failures too (see above).
 
 ## How to get help
 

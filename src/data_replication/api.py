@@ -20,10 +20,14 @@ from __future__ import annotations
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Union
 
 from data_replication.exceptions import DataReplicationError
-from data_replication.main import RunOutcome, main
+
+if (
+    TYPE_CHECKING
+):  # main.py is imported lazily (see run) to keep `import data_replication` light
+    from data_replication.main import RunOutcome
 
 
 class ReplicationRunError(DataReplicationError):
@@ -95,25 +99,28 @@ def build_cli_args(
     argv: List[str] = [str(config_path)]
 
     def add(flag: str, value: Optional[str]) -> None:
+        # Always the --long=value form: a value that starts with "-" (e.g. a
+        # run id) is then never parsed as an option. Every option we emit has a
+        # long name (see setup_argument_parser).
         if value is not None:
-            argv.extend([flag, value])
+            argv.append(f"{flag}={value}")
 
-    add("-o", _joined(operations))
-    add("-tc", _joined(target_catalogs))
-    add("-ts", _joined(target_schemas))
-    add("-tb", _joined(target_tables))
-    add("-uc", _joined(uc_object_types))
-    add("-tt", _joined(table_types))
-    add("-con", None if concurrency is None else str(concurrency))
+    add("--operation", _joined(operations))
+    add("--target-catalogs", _joined(target_catalogs))
+    add("--target-schemas", _joined(target_schemas))
+    add("--target-tables", _joined(target_tables))
+    add("--uc-object-types", _joined(uc_object_types))
+    add("--table-types", _joined(table_types))
+    add("--concurrency", None if concurrency is None else str(concurrency))
     add("--run-id", run_id or None)
-    add("-env", environment or None)
+    add("--environment", environment or None)
     add("--env-path", env_path or None)
     add("--profile", profile or None)
     argv.extend(extra_args)
     return argv
 
 
-def _failure_message(outcome: RunOutcome) -> str:
+def _failure_message(outcome: "RunOutcome") -> str:
     reasons = []
     if outcome.exit_code != 0:
         reasons.append(f"exit code {outcome.exit_code}")
@@ -166,6 +173,8 @@ def run(
     Raises:
         ReplicationRunError: If ``raise_on_failure`` and the run failed.
     """
+    from data_replication.main import RunOutcome, main  # lazy: see module note
+
     effective_run_id = run_id or str(uuid.uuid4())
     argv = build_cli_args(
         config_path,
@@ -187,9 +196,14 @@ def run(
     try:
         exit_code = main(argv, outcome=outcome)
     except SystemExit as exc:
-        # argparse rejected an argument and called sys.exit(2); report it as a
-        # run error instead of exiting the caller's process.
-        exit_code = exc.code if isinstance(exc.code, int) and exc.code else 2
+        # argparse calls sys.exit(2) on a bad argument, and --help exits 0. Keep
+        # real integer codes; map a non-integer message (sys.exit("msg")) to 1.
+        if exc.code is None:
+            exit_code = 0
+        elif isinstance(exc.code, int):
+            exit_code = exc.code
+        else:
+            exit_code = 1
     outcome.exit_code = exit_code
 
     if raise_on_failure and outcome.failed:
@@ -201,3 +215,25 @@ def run(
             failed_phases=outcome.failed_phases,
         )
     return outcome
+
+
+def status_counts(
+    spark: Any, audit_table: str, run_id: str
+) -> Optional[Dict[str, int]]:
+    """Per-status object counts for one run, read from the audit table.
+
+    Counts object rows only (the ``*_summary`` rows are excluded). Best effort:
+    returns None if the query fails, e.g. when ``spark`` is not connected to the
+    workspace that holds the audit table. ``audit_table`` comes from the run's
+    configuration; only ``run_id`` is a bound parameter.
+    """
+    try:
+        rows = spark.sql(
+            f"SELECT status, count(*) AS n FROM {audit_table} "
+            "WHERE run_id = :run_id AND right(operation_type, 8) <> '_summary' "
+            "GROUP BY status",
+            args={"run_id": run_id},
+        ).collect()
+        return {str(r["status"]): int(r["n"]) for r in rows}
+    except Exception:
+        return None

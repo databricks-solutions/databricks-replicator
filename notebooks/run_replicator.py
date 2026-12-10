@@ -52,6 +52,7 @@ if _src not in sys.path:
     sys.path.insert(0, _src)
 
 from data_replication import ReplicationRunError, run  # noqa: E402
+from data_replication.api import status_counts  # noqa: E402
 
 # COMMAND ----------
 
@@ -96,5 +97,12 @@ result = {
     "exit_code": outcome.exit_code,
     "failed_phases": outcome.failed_phases,
 }
+# Per-object status counts from the audit table (best effort). `spark` is this
+# notebook's session, so this works when the audit table is in this workspace and
+# is left out of the summary otherwise.
+if outcome.audit_table:
+    counts = status_counts(spark, outcome.audit_table, outcome.run_id)
+    if counts is not None:
+        result["object_status_counts"] = counts
 print(json.dumps(result, indent=2))
 dbutils.notebook.exit(json.dumps(result))
