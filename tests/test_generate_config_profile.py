@@ -168,3 +168,41 @@ class TestUcObjectTypeScope:
         spark = _spark([])
         list_catalog_tables(spark, "cat", _catalog(uc_object_types=["view"]))
         assert "table_type IN ('VIEW')" in spark.statements[0]
+
+
+class TestUcObjectTypePrecedence:
+    """BaseProvider._get_tables: a non-empty uc_object_types replaces table_types."""
+
+    def test_uc_types_replace_table_types_without_expression(self):
+        spark = _spark([])
+        list_catalog_tables(
+            spark, "cat", _catalog(table_types=["managed"], uc_object_types=["view"])
+        )
+        stmt = spark.statements[0]
+        assert "table_type IN ('VIEW')" in stmt
+        assert "MANAGED" not in stmt
+
+    def test_uc_types_replace_schema_table_types_in_target_schemas(self):
+        spark = _spark([])
+        catalog = _catalog(
+            uc_object_types=["view"],
+            target_schemas=[{"schema_name": "s", "table_types": ["managed"]}],
+        )
+        list_catalog_tables(spark, "cat", catalog)
+        stmt = spark.statements[0]
+        assert "table_type IN ('VIEW')" in stmt
+        assert "MANAGED" not in stmt
+
+    def test_catalog_expression_route_keeps_table_types_and_intersects(self):
+        # The replicator's schema_table_filter_expression route builds the table
+        # list with table_types and then applies uc_object_types on top.
+        spark = _spark([])
+        catalog = _catalog(
+            schema_table_filter_expression="table_name like 'a%'",
+            table_types=["managed"],
+            uc_object_types=["view"],
+        )
+        list_catalog_tables(spark, "cat", catalog)
+        stmt = spark.statements[0]
+        assert "table_type = 'MANAGED'" in stmt
+        assert "table_type IN ('VIEW')" in stmt

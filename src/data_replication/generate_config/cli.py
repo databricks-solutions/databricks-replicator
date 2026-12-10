@@ -10,7 +10,10 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
+import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -39,11 +42,13 @@ from data_replication.generate_config.render import (
     render_job_yaml,
     render_summary_csv,
     render_summary_markdown,
+    table_narrowing,
     template_catalog,
     validate_group_document,
 )
 
 DEFAULT_OUTPUT_DIR = "configs/generated"
+GENERATED_GROUP_RE = re.compile(r"^.+__group_\d{2}_(standard|streaming|xl)\.yaml$")
 JOB_FILE_NAME = "data_replication_generated.job.yml"
 SUMMARY_MD = "generate_config_summary.md"
 SUMMARY_CSV = "generate_config_summary.csv"
@@ -136,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"also write {JOB_FILE_NAME}: a DAB job with one task per group",
     )
     parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="remove previous generated group files (<catalog>__group_NN_<kind>.yaml) from --output-dir",
+    )
+    parser.add_argument(
         "--job-sequential",
         action="store_true",
         help="chain the job tasks in run order instead of running them in parallel",
@@ -210,18 +220,37 @@ def _say(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _relative(path: Path) -> str:
+def _bundle_path(path: Path) -> str:
+    """A path relative to the bundle root (the working directory), for DAB job
+    parameters. Warns when the path escapes the root, because the job task
+    would not find the file from the bundle."""
+    root = Path.cwd()
     try:
-        return Path(os.path.relpath(path, Path.cwd())).as_posix()
+        rel = Path(os.path.relpath(path, root)).as_posix()
     except ValueError:  # different drive on Windows
-        return path.as_posix()
+        rel = path.as_posix()
+    if rel == ".." or rel.startswith("../"):
+        _say(
+            f"warning: {path} is outside the bundle root ({root}); "
+            f"job parameter '{rel}' will not resolve from the bundle"
+        )
+    return rel
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
 
 
 def _stale_group_files(out: Path, expected: Sequence[str]) -> List[str]:
+    """Previous generated group files (by name pattern) that this run did not produce."""
     if not out.is_dir():
         return []
     current = set(expected)
-    return sorted(p.name for p in out.glob("*__group_*.yaml") if p.name not in current)
+    return sorted(
+        p.name
+        for p in out.iterdir()
+        if p.is_file() and GENERATED_GROUP_RE.match(p.name) and p.name not in current
+    )
 
 
 def _run(args: argparse.Namespace, connect=_connect_source) -> int:
@@ -263,7 +292,9 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
     spark = connect(args, loaded)
     groups: List[PlannedGroup] = []
     unsized: List[str] = []
+    narrowing = {}
     for catalog in loaded.target_catalogs:
+        narrowing[catalog.catalog_name] = table_narrowing(catalog)
         tmpl_catalog = template_catalog(raw, catalog.catalog_name)
         explicit_source = (tmpl_catalog.get("replication_config") or {}).get(
             "source_catalog"
@@ -293,7 +324,7 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
     # Validate every group before writing anything: one bad group writes nothing.
     documents: Dict[str, Tuple[PlannedGroup, str]] = {}
     for group in groups:
-        doc = build_group_document(raw, group)
+        doc = build_group_document(raw, group, narrowing=narrowing[group.catalog])
         try:
             validate_group_document(doc, template_path, args.environment, args.env_path)
         except ConfigurationError as e:
@@ -325,28 +356,59 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
 
     out = Path(args.output_dir)
     stale = _stale_group_files(out, list(documents))
-    if stale:
-        _say(
-            f"warning: {len(stale)} group file(s) in {out} were not produced by this run: {', '.join(stale)}"
-        )
-    out.mkdir(parents=True, exist_ok=True)
-    for file_name, (_, text) in documents.items():
-        (out / file_name).write_text(text, encoding="utf-8")
-    (out / SUMMARY_MD).write_text(markdown, encoding="utf-8")
-    (out / SUMMARY_CSV).write_text(render_summary_csv(report), encoding="utf-8")
-    written = [out / f for f in documents] + [out / SUMMARY_MD, out / SUMMARY_CSV]
-    if args.emit_job_yaml:
-        job_groups = [(g, _relative(out / g.file_name)) for g in groups]
-        (out / JOB_FILE_NAME).write_text(
-            render_job_yaml(
-                "data_replication_generated", job_groups, sequential=args.job_sequential
-            ),
-            encoding="utf-8",
-        )
-        written.append(out / JOB_FILE_NAME)
 
+    extra: List[str] = []
+    if args.environment:
+        extra += ["--environment", args.environment]
+    if args.env_path:
+        extra += [
+            "--env-path",
+            f"${{workspace.file_path}}/{_bundle_path(Path(args.env_path).resolve())}",
+        ]
+
+    # Stage every file next to the output directory, then move them in. A failure
+    # while writing leaves the previous set untouched.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".generate-config-", dir=out.parent))
+    try:
+        written: List[str] = []
+        for file_name, (_, text) in documents.items():
+            _write_text(staging / file_name, text)
+            written.append(file_name)
+        _write_text(staging / SUMMARY_MD, markdown)
+        _write_text(staging / SUMMARY_CSV, render_summary_csv(report))
+        written += [SUMMARY_MD, SUMMARY_CSV]
+        if args.emit_job_yaml:
+            job_groups = [(g, _bundle_path(out / g.file_name)) for g in groups]
+            _write_text(
+                staging / JOB_FILE_NAME,
+                render_job_yaml(
+                    "data_replication_generated",
+                    job_groups,
+                    sequential=args.job_sequential,
+                    extra_args=extra,
+                ),
+            )
+            written.append(JOB_FILE_NAME)
+
+        out.mkdir(parents=True, exist_ok=True)
+        if args.clean:
+            for name in stale:
+                (out / name).unlink()
+        for name in written:
+            os.replace(staging / name, out / name)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    if stale and not args.clean:
+        _say(
+            f"warning: {len(stale)} group file(s) in {out} were not produced by this run "
+            f"(kept; pass --clean to remove): {', '.join(stale)}"
+        )
     print(markdown)
     _say(f"wrote {len(written)} file(s) to {out}")
+    if args.clean and stale:
+        _say(f"removed {len(stale)} previous group file(s)")
     return 0
 
 

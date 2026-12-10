@@ -214,7 +214,7 @@ The subcommand is dispatched before the replication parser. Making it a real arg
 
 The keys in this table replace the template's values. Other `concurrency` keys (for example `parallel_table_filter`) are copied from the template. The template's `retry` is replaced in every group.
 
-**Scope in the generated files.** A standard group that holds a whole schema lists the schema and `exclude_tables` for its XL and streaming tables. Otherwise the group lists its tables explicitly. Explicit lists are used whenever the template narrows tables by a schema-level `tables`, `exclude_tables` or `table_filter_expression`, or by a catalog-level `schema_table_filter_expression`, because whole-schema entries would then mean something different at run time.
+**Scope in the generated files.** A standard group that holds a whole schema lists the schema and `exclude_tables` for its XL and streaming tables. Otherwise the group lists its tables explicitly. Explicit lists are used whenever the effective config narrows tables: a schema-level `tables`, `exclude_tables` or `table_filter_expression` (from the template or from `-ts`/`-tb`), or a catalog-level `schema_table_filter_expression` (from the template or `-tfe`). Whole-schema entries would otherwise mean something different at run time.
 
 **Outputs** (in `--output-dir`, default `configs/generated`):
 - `<catalog>__group_NN_<kind>.yaml`, one per group, numbered in suggested run order (XL and largest first, streaming last). Every file is validated before anything is written: environment merge, then the Pydantic models. If any group is invalid, nothing is written.
@@ -223,5 +223,10 @@ The keys in this table replace the template's values. Other `concurrency` keys (
 - `--dry-run`: prints the same summary to stdout and writes nothing.
 - `--skip-size-probe`: no `DESCRIBE DETAIL`. Groups are packed by table count and type only. There is no XL isolation, and generated groups disable size-aware scheduling.
 
-**Limits.** Volumes are not counted. Re-profiling and diffing against earlier output, cost estimates, and splitting a single table are out of scope. A template-level `uc_object_types` narrows the profile the same way the replicator does for catalog-level types. Schema-level `uc_object_types` are not used in profiling, so such a template can over-count tables in the summary (the groups themselves still run with the template's settings).
+**Limits.** Volumes are not counted. Re-profiling and diffing against earlier output, cost estimates, and splitting a single table are out of scope.
 
+**Known differences from a run.**
+- Table types: a non-empty catalog-level `uc_object_types` replaces `table_types`, as in `BaseProvider._get_tables`. Profiling applies the same rule for catalog-level `uc_object_types`. Schema-level `uc_object_types` are not applied when profiling, so a template that relies on them can over-count tables in the summary. The generated groups still run with the template's settings.
+- Schema-level `table_filter_expression` is evaluated against `information_schema.tables` columns (`table_name`, `table_schema`) when profiling. At run time the replicator evaluates it against `SHOW TABLES` columns (`tableName`), so the same expression can select different tables. Profiling writes explicit `tables:` lists for these schemas, so the generated groups list exactly the profiled tables. If you rely on this expression, check the summary's table list against a real run.
+- `--clean` removes only previous files named `<catalog>__group_NN_<kind>.yaml` in `--output-dir`. Files are written to a staging directory and moved into place, so a failure while writing leaves the previous set intact.
+- `--environment` and `--env-path` are passed to every job task, and job paths are relative to the bundle root. A path outside the bundle root is warned about, because the job task would not find the file.

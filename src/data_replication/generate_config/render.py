@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import yaml
 
 from data_replication.config.loader import ConfigLoader
-from data_replication.config.models import ReplicationSystemConfig
+from data_replication.config.models import ReplicationSystemConfig, TargetCatalogConfig
 from data_replication.generate_config.plan import (
     GB,
     KIND_STREAMING,
@@ -51,20 +51,35 @@ def template_catalog(template: dict, catalog_name: str) -> dict:
     return {}
 
 
-def _template_has_table_scope(template: dict, catalog_tmpl: dict, schema: str) -> bool:
-    """True when the template narrows tables beyond the schema name, so whole-schema
-    entries would not mean the same thing once the replicator applies them."""
-    if catalog_tmpl.get("schema_table_filter_expression"):
-        return True
-    for entry in catalog_tmpl.get("target_schemas") or []:
-        if entry.get("schema_name") == schema and any(
-            entry.get(k) for k in _SCHEMA_SCOPE_KEYS
-        ):
-            return True
-    return False
+@dataclass(frozen=True)
+class TableNarrowing:
+    """Table-level scope in effect for one catalog after CLI overrides.
+
+    ``catalog``: a catalog-level schema_table_filter_expression is set.
+    ``schemas``: schemas whose target_schemas entry lists tables, exclude_tables or
+    table_filter_expression. Whole-schema entries are only valid when neither
+    applies, because the replicator would apply those filters at run time.
+    """
+
+    catalog: bool = False
+    schemas: frozenset = frozenset()
 
 
-def _schema_entry(scope: SchemaScope, template: dict, catalog_tmpl: dict) -> dict:
+def table_narrowing(catalog_config: TargetCatalogConfig) -> TableNarrowing:
+    """Narrowing of a loaded (effective) catalog config, CLI overrides included."""
+    schemas = frozenset(
+        s.schema_name
+        for s in catalog_config.target_schemas or []
+        if s.tables or s.exclude_tables or s.table_filter_expression
+    )
+    return TableNarrowing(
+        catalog=bool(catalog_config.schema_table_filter_expression), schemas=schemas
+    )
+
+
+def _schema_entry(
+    scope: SchemaScope, catalog_tmpl: dict, narrowing: TableNarrowing
+) -> dict:
     tmpl_schema = next(
         (
             entry
@@ -79,9 +94,8 @@ def _schema_entry(scope: SchemaScope, template: dict, catalog_tmpl: dict) -> dic
         if k not in _SCHEMA_SCOPE_KEYS | _SCHEMA_DERIVED_KEYS
     }
     entry["schema_name"] = scope.schema
-    if scope.whole and not _template_has_table_scope(
-        template, catalog_tmpl, scope.schema
-    ):
+    narrowed = narrowing.catalog or scope.schema in narrowing.schemas
+    if scope.whole and not narrowed:
         if scope.exclude:
             entry["exclude_tables"] = [{"table_name": n} for n in scope.exclude]
     else:
@@ -89,8 +103,16 @@ def _schema_entry(scope: SchemaScope, template: dict, catalog_tmpl: dict) -> dic
     return entry
 
 
-def build_group_document(template: dict, group: PlannedGroup) -> dict:
-    """The YAML document for one planned group, derived from the template."""
+def build_group_document(
+    template: dict,
+    group: PlannedGroup,
+    narrowing: TableNarrowing = TableNarrowing(),
+) -> dict:
+    """The YAML document for one planned group, derived from the template.
+
+    ``narrowing`` comes from the loaded catalog config (CLI overrides included),
+    not from the raw template, which may lack -ts/-tb/-tfe scope.
+    """
     doc = deepcopy(template)
     doc.pop("target_catalogs", None)
     base = template.get("replication_group", "generated")
@@ -127,7 +149,7 @@ def build_group_document(template: dict, group: PlannedGroup) -> dict:
     }
 
     entry["target_schemas"] = [
-        _schema_entry(scope, template, catalog_tmpl) for scope in group.schema_scopes
+        _schema_entry(scope, catalog_tmpl, narrowing) for scope in group.schema_scopes
     ]
     doc["target_catalogs"] = [entry]
     return doc
@@ -324,9 +346,12 @@ def render_job_yaml(
     job_name: str,
     groups_with_paths: Sequence[Tuple[PlannedGroup, str]],
     sequential: bool,
+    extra_args: Sequence[str] = (),
 ) -> str:
     """A DAB job with one spark_python_task per group, based on
-    resources/data_replication.job.yml. Paths are relative to the bundle root."""
+    resources/data_replication.job.yml. Paths are relative to the bundle root.
+    ``extra_args`` (for example --environment/--env-path used to validate the
+    groups) are appended to every task's parameters after the config path."""
     tasks = []
     previous: Optional[str] = None
     for group, path in groups_with_paths:
@@ -335,7 +360,7 @@ def render_job_yaml(
             "task_key": task_key,
             "spark_python_task": {
                 "python_file": "${workspace.file_path}/src/data_replication/main.py",
-                "parameters": [f"${{workspace.file_path}}/{path}"],
+                "parameters": [f"${{workspace.file_path}}/{path}", *extra_args],
             },
             "environment_key": "Default",
         }

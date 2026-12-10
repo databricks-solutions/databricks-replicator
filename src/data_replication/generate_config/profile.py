@@ -80,18 +80,34 @@ def uc_table_types(uc_object_types) -> Optional[set]:
     return selected or None
 
 
+def _without_table_types(catalog_config: TargetCatalogConfig) -> TargetCatalogConfig:
+    """A copy whose catalog and schema table_types are cleared (uc_object_types wins)."""
+    effective = catalog_config.model_copy(deep=True)
+    effective.table_types = None
+    for schema in effective.target_schemas or []:
+        schema.table_types = None
+    return effective
+
+
 def scope_expression(catalog_config: TargetCatalogConfig) -> Optional[str]:
-    """WHERE expression (without the WHERE keyword) for the catalog's scope."""
-    expression = build_schema_table_filter_expression(catalog_config, PROFILE_OPERATION)
-    if expression is None and catalog_config.table_types:
-        # No schema-level expression: the replicator filters catalog table types
-        # separately, so apply them here.
-        expression = table_type_filter_expression(
-            catalog_config.table_types, PROFILE_OPERATION
-        )
-    kinds = uc_table_types(catalog_config.uc_object_types)
-    if kinds and not catalog_config.table_types:
-        quoted = ", ".join(f"'{k.upper()}'" for k in sorted(kinds))
+    """WHERE expression (without the WHERE keyword) for the catalog's scope.
+
+    Mirrors BaseProvider._get_tables: a non-empty uc_object_types replaces
+    table_types. The exception is the catalog-level schema_table_filter_expression
+    route, where the replicator builds the table list with table_types first and
+    then applies uc_object_types, so both apply (intersection).
+    """
+    uc_kinds = uc_table_types(catalog_config.uc_object_types)
+    route = bool(catalog_config.schema_table_filter_expression)
+    config = catalog_config
+    if uc_kinds is not None and not route:
+        config = _without_table_types(catalog_config)
+    expression = build_schema_table_filter_expression(config, PROFILE_OPERATION)
+    if expression is None and config.table_types:
+        # No schema-level expression: filter the catalog table types here.
+        expression = table_type_filter_expression(config.table_types, PROFILE_OPERATION)
+    if uc_kinds is not None:
+        quoted = ", ".join(f"'{k.upper()}'" for k in sorted(uc_kinds))
         uc_filter = f"table_type IN ({quoted})"
         expression = f"({expression}) and {uc_filter}" if expression else uc_filter
     return expression

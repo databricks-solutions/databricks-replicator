@@ -20,11 +20,13 @@ from data_replication.generate_config.plan import (
 )
 from data_replication.generate_config.render import (
     SummaryReport,
+    TableNarrowing,
     build_group_document,
     dump_group_yaml,
     render_job_yaml,
     render_summary_csv,
     render_summary_markdown,
+    table_narrowing,
     validate_group_document,
 )
 
@@ -136,17 +138,44 @@ class TestGroupDocument:
             "retry_delay_seconds": 5,
         }
 
-    def test_explicit_table_list_when_template_has_table_level_scope(self):
-        template = deepcopy(TEMPLATE)
-        template["target_catalogs"][0]["target_schemas"][0][
-            "table_filter_expression"
-        ] = "table_name like 't%'"
+    def test_explicit_table_list_when_effective_scope_narrows_tables(self):
+        # The decision comes from the loaded (effective) config, so CLI overrides
+        # such as -ts/-tb count even though the raw template has no table lists.
         groups = _groups([_t("s", "a", 1), _t("s", "b", 1)])
-        doc = build_group_document(template, groups[0])
+        narrowing = TableNarrowing(schemas=frozenset({"s"}))
+        doc = build_group_document(TEMPLATE, groups[0], narrowing=narrowing)
         (schema,) = doc["target_catalogs"][0]["target_schemas"]
         assert schema["tables"] == [{"table_name": "a"}, {"table_name": "b"}]
-        assert "table_filter_expression" not in schema
         assert "exclude_tables" not in schema
+
+    def test_catalog_expression_forces_explicit_lists_everywhere(self):
+        groups = _groups([_t("s", "a", 1), _t("s", "b", 1)])
+        doc = build_group_document(
+            TEMPLATE, groups[0], narrowing=TableNarrowing(catalog=True)
+        )
+        (schema,) = doc["target_catalogs"][0]["target_schemas"]
+        assert schema["tables"] == [{"table_name": "a"}, {"table_name": "b"}]
+
+    def test_unnarrowed_whole_schema_stays_whole(self):
+        groups = _groups([_t("s", "a", 1), _t("s", "b", 1)])
+        doc = build_group_document(TEMPLATE, groups[0])
+        (schema,) = doc["target_catalogs"][0]["target_schemas"]
+        assert schema == {"schema_name": "s", "table_types": ["managed", "external"]}
+
+    def test_table_narrowing_reads_the_loaded_catalog(self):
+        from data_replication.config.models import TargetCatalogConfig
+
+        plain = TargetCatalogConfig(catalog_name="c")
+        assert table_narrowing(plain) == TableNarrowing()
+        tables = TargetCatalogConfig(
+            catalog_name="c",
+            target_schemas=[{"schema_name": "s", "tables": [{"table_name": "a"}]}],
+        )
+        assert table_narrowing(tables) == TableNarrowing(schemas=frozenset({"s"}))
+        expr = TargetCatalogConfig(
+            catalog_name="c", schema_table_filter_expression="table_name like 'a%'"
+        )
+        assert table_narrowing(expr) == TableNarrowing(catalog=True)
 
     def test_catalog_scope_keys_are_dropped_from_template(self):
         template = deepcopy(TEMPLATE)
@@ -298,3 +327,18 @@ class TestJobYaml:
         tasks = doc["resources"]["jobs"]["gen_job"]["tasks"]
         assert "depends_on" not in tasks[0]
         assert tasks[1]["depends_on"] == [{"task_key": tasks[0]["task_key"]}]
+
+
+class TestJobYamlExtraArgs:
+    def test_environment_arguments_are_passed_to_every_task(self):
+        groups = _groups([_t("s", "big", 2048 * GB), _t("s", "a", 1)])
+        paths = [f"configs/generated/{g.file_name}" for g in groups]
+        extra = ["--environment", "dev", "--env-path", "configs/environments.yaml"]
+        doc = yaml.safe_load(
+            render_job_yaml(
+                "gen_job", list(zip(groups, paths)), sequential=False, extra_args=extra
+            )
+        )
+        for task in doc["resources"]["jobs"]["gen_job"]["tasks"]:
+            params = task["spark_python_task"]["parameters"]
+            assert params[1:] == extra

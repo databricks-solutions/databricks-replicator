@@ -324,3 +324,119 @@ def test_explicit_template_source_catalog_is_profiled(workspace):
     assert any(
         "FROM `src_cat`.information_schema.tables" in s for s in spark.statements
     )
+
+
+def _group_docs(workspace):
+    out = workspace / "out"
+    return {
+        p.name: yaml.safe_load(p.read_text())["target_catalogs"][0]
+        for p in sorted(out.glob("*__group_*.yaml"))
+    }
+
+
+class TestScopeOverridesReachTheYaml:
+    def test_ts_and_tb_list_exactly_the_profiled_table(self, workspace):
+        # The source answers with the rows the -ts/-tb filter selects.
+        spark = FakeSpark([("s", "small", "MANAGED")], {"cat.s.small": 1 * GB})
+        assert _run(workspace, spark, "-ts", "s", "-tb", "small") == 0
+        assert "table_name = 'small'" in spark.statements[0]
+        ((name, catalog),) = _group_docs(workspace).items()
+        assert catalog["target_schemas"] == [
+            {"schema_name": "s", "tables": [{"table_name": "small"}]}
+        ]
+
+    def test_tfe_lists_exactly_the_profiled_tables(self, workspace):
+        spark = FakeSpark([("s", "medium", "MANAGED")], {"cat.s.medium": 1 * GB})
+        assert _run(workspace, spark, "-tfe", "table_name = 'medium'") == 0
+        assert "table_name = 'medium'" in spark.statements[0]
+        ((name, catalog),) = _group_docs(workspace).items()
+        assert catalog["target_schemas"] == [
+            {"schema_name": "s", "tables": [{"table_name": "medium"}]}
+        ]
+        assert "schema_table_filter_expression" not in catalog
+
+    def test_ts_alone_still_writes_whole_schema(self, workspace):
+        spark = FakeSpark(SCOPE, SIZES)
+        assert _run(workspace, spark, "-ts", "s") == 0
+        whole = [
+            c["target_schemas"][0]
+            for c in _group_docs(workspace).values()
+            if "exclude_tables" in c["target_schemas"][0]
+        ]
+        assert whole, "expected a whole-schema standard group with exclusions"
+
+
+class TestJobEnvironmentArgs:
+    def test_environment_and_env_path_reach_every_job_task(self, workspace):
+        spark = FakeSpark(SCOPE, SIZES)
+        env = str(workspace / "environments.yaml")
+        assert (
+            _run(
+                workspace,
+                spark,
+                "--emit-job-yaml",
+                "--environment",
+                "test_env",
+                "--env-path",
+                env,
+            )
+            == 0
+        )
+        job = yaml.safe_load((workspace / "out" / gen.JOB_FILE_NAME).read_text())
+        for task in job["resources"]["jobs"]["data_replication_generated"]["tasks"]:
+            params = task["spark_python_task"]["parameters"]
+            assert params[1:3] == ["--environment", "test_env"]
+            assert params[3] == "--env-path"
+            assert params[4].endswith("environments.yaml")
+
+
+class TestCleanAndAtomicWrite:
+    def test_clean_removes_only_previous_generated_group_files(self, workspace):
+        out = workspace / "out"
+        out.mkdir()
+        stale = out / "cat__group_09_standard.yaml"
+        stale.write_text("old")
+        (out / "keep.yaml").write_text("mine")
+        (out / "notes.md").write_text("mine")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES), "--clean") == 0
+        assert not stale.exists()
+        assert (out / "keep.yaml").read_text() == "mine"
+        assert (out / "notes.md").read_text() == "mine"
+        assert (out / "cat__group_01_xl.yaml").exists()
+
+    def test_without_clean_stale_files_are_kept(self, workspace, capsys):
+        out = workspace / "out"
+        out.mkdir()
+        stale = out / "cat__group_09_standard.yaml"
+        stale.write_text("old")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES)) == 0
+        assert stale.read_text() == "old"
+        assert "--clean" not in capsys.readouterr().out
+
+    def test_failure_mid_write_leaves_previous_set_intact(self, workspace, monkeypatch):
+        out = workspace / "out"
+        out.mkdir()
+        previous = out / "cat__group_01_xl.yaml"
+        previous.write_text("OLD")
+        calls = {"n": 0}
+        real_write = gen._write_text
+
+        def flaky(path, text):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            real_write(path, text)
+
+        monkeypatch.setattr(gen, "_write_text", flaky)
+        with pytest.raises(OSError):
+            _run(workspace, FakeSpark(SCOPE, SIZES), "--clean")
+        assert previous.read_text() == "OLD"
+        assert not [
+            p for p in workspace.iterdir() if p.name.startswith(".generate-config-")
+        ]
+
+
+class TestBundleRootWarning:
+    def test_paths_outside_the_bundle_root_are_warned_about(self, workspace, capsys):
+        assert _run(workspace, FakeSpark(SCOPE, SIZES), "--emit-job-yaml") == 0
+        assert "outside the bundle root" in capsys.readouterr().err
