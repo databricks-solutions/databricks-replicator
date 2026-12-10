@@ -86,6 +86,8 @@ class ConcurrencyConfig(BaseModel):
     size_buckets: Optional[List[SizeBucketConfig]] = Field(default=None, min_length=1)
     # Never run the size probe; size-aware ordering and bucket admission are disabled.
     skip_size_probe: bool = Field(default=False)
+    # Total deadline for the size probe. Tables not probed by then are treated as unknown size.
+    size_probe_timeout_seconds: int = Field(default=300, ge=1)
 
     @model_validator(mode="after")
     def _validate_size_buckets(self):
