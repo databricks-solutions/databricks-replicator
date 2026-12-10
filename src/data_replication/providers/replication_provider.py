@@ -41,9 +41,12 @@ from ..constants import (
 )
 from ..exceptions import ReplicationError, TableNotFoundError
 from ..sql_utils import (
+    has_cluster_by_auto,
+    parse_clustering_column,
     quote_identifier,
     quote_string,
     rewrite_catalog_references,
+    rewrite_cluster_by_auto,
     strip_inline_masks_and_row_filters,
     strip_unreplayable_tblproperties,
 )
@@ -2771,6 +2774,7 @@ class ReplicationProvider(BaseProvider):
         # Initialised before the try so the failure path can report it even
         # when the error happens before any replication attempt.
         attempt = 1
+        ddl_details: dict = {}
         try:
             self.logger.info(
                 f"Starting replication: {source_table} -> {target_table}",
@@ -2798,6 +2802,9 @@ class ReplicationProvider(BaseProvider):
                         source_table_type.upper(),
                         replication_operation,
                         replication_config,
+                        target_catalog,
+                        schema_name,
+                        ddl_details,
                     )
                 )
             else:
@@ -2855,6 +2862,7 @@ class ReplicationProvider(BaseProvider):
                             "source_table": source_table,
                             "table_type": source_table_type.lower(),
                             "step1_query": step1_query,
+                            **ddl_details,
                         },
                         attempt_number=attempt,
                         max_attempts=max_attempts,
@@ -2889,6 +2897,7 @@ class ReplicationProvider(BaseProvider):
                         "source_table": source_table,
                         "table_type": source_table_type.lower(),
                         "step1_query": step1_query,
+                        **ddl_details,
                     },
                     attempt_number=attempt,
                     max_attempts=max_attempts,
@@ -3010,6 +3019,9 @@ class ReplicationProvider(BaseProvider):
         table_type: str,
         replication_operation,
         replication_config,
+        target_catalog: str,
+        schema_name: str,
+        run_details: Optional[dict] = None,
     ) -> List[RunResult]:
         """
         Replicate a single table using create or replace.
@@ -3019,6 +3031,10 @@ class ReplicationProvider(BaseProvider):
             target_table: Full target table name
             max_attempts: Maximum number of retry attempts
             replication_operation: Function to execute the replication operation
+            target_catalog: Target catalog name, unquoted (used for the PO read)
+            schema_name: Schema name, unquoted (used for the PO read)
+            run_details: Optional dict the caller merges into the RunResult
+                details. Receives cluster_by_auto when the DDL had CLUSTER BY AUTO.
         Returns:
             Tuple containing:
                 - result: Boolean indicating success or failure
@@ -3045,6 +3061,11 @@ class ReplicationProvider(BaseProvider):
         step1_query = self._clean_table_ddl(
             step1_query, source_table, target_table, replication_config
         )
+        step1_query, cluster_by_details = self._resolve_cluster_by_auto(
+            step1_query, source_table, target_table, target_catalog, schema_name
+        )
+        if cluster_by_details is not None and run_details is not None:
+            run_details["cluster_by_auto"] = cluster_by_details
         if table_type == "EXTERNAL":
             if replication_config.replicate_as_managed:
                 self.logger.info(
@@ -3100,6 +3121,118 @@ class ReplicationProvider(BaseProvider):
                     extra={"run_id": self.run_id, "operation": "uc_replication"},
                 )
         return ddl
+
+    def _resolve_cluster_by_auto(
+        self,
+        ddl: str,
+        source_table: str,
+        target_table: str,
+        target_catalog: str,
+        schema_name: str,
+    ) -> tuple[str, dict | None]:
+        """
+        Make a source ``CLUSTER BY AUTO`` clause replayable on the target.
+
+        ``CLUSTER BY AUTO`` needs predictive optimization (PO) on the table. The
+        replicator disables PO on catalogs and schemas it creates unless
+        replicate_enable_predictive_optimization is true, so replaying the clause
+        fails with CLUSTER_BY_AUTO_REQUIRES_PREDICTIVE_OPTIMIZATION.
+
+        Only a confirmed ENABLE on the target keeps the clause. In every other case,
+        including a flag that cannot be read, the clause is replaced with the
+        source's current clustering columns (DESCRIBE DETAIL), or dropped when the
+        source has none or cannot be described. The target table then has fixed
+        clustering (or none), which the returned details record.
+
+        Returns:
+            (ddl, details). details is None when the DDL has no CLUSTER BY AUTO.
+        """
+        if not has_cluster_by_auto(ddl):
+            return ddl, None
+
+        log_extra = {"run_id": self.run_id, "operation": "uc_replication"}
+        po_flag = self._target_po_flag(target_table, target_catalog, schema_name)
+        if po_flag == "ENABLE":
+            self.logger.debug(
+                f"Keeping CLUSTER BY AUTO from {source_table}: predictive optimization "
+                f"is ENABLED on target {target_table}",
+                extra=log_extra,
+            )
+            return ddl, {
+                "source_clustering": "AUTO",
+                "action": "kept",
+                "target_predictive_optimization": po_flag,
+            }
+
+        details: dict = {
+            "source_clustering": "AUTO",
+            "target_predictive_optimization": po_flag,
+        }
+        try:
+            entries = self._source_clustering_columns(source_table)
+            paths = [parse_clustering_column(entry) for entry in entries]
+        except Exception as e:
+            # Without the source's columns the only replayable option is no clustering.
+            entries, paths = [], []
+            details["source_clustering_error"] = str(e)
+            self.logger.warning(
+                f"Could not read clustering columns of {source_table} "
+                f"(DESCRIBE DETAIL): {e}",
+                extra=log_extra,
+            )
+
+        ddl = rewrite_cluster_by_auto(ddl, paths)
+        if entries:
+            target_clustering = f"CLUSTER BY ({', '.join(entries)})"
+        else:
+            target_clustering = (
+                "no liquid clustering (the source has no clustering columns yet"
+                " or they could not be read)"
+            )
+        self.logger.warning(
+            f"CLUSTER BY AUTO on source {source_table} is not replayed on target "
+            f"{target_table}: predictive optimization is "
+            f"{po_flag or 'not readable (treated as disabled)'} on the target, and "
+            f"CLUSTER BY AUTO requires it. Target uses {target_clustering}. Set "
+            "replicate_enable_predictive_optimization to true to keep CLUSTER BY AUTO.",
+            extra=log_extra,
+        )
+        details["action"] = "rewritten" if entries else "dropped"
+        details["target_clustering_columns"] = list(entries)
+        return ddl, details
+
+    def _target_po_flag(
+        self, target_table: str, target_catalog: str, schema_name: str
+    ) -> Optional[str]:
+        """
+        Effective predictive optimization flag on the target for ``target_table``.
+
+        Reads the table's flag when the table exists, otherwise the schema's, which
+        a new table inherits. Uses the same SDK read as the PO check before deep
+        clone (#72). Returns None when the flag cannot be read.
+        """
+        try:
+            if self.target_spark.catalog.tableExists(target_table):
+                po = self.target_dbops.get_table_predictive_optimization(target_table)
+            else:
+                po = self.target_dbops.get_schema_predictive_optimization(
+                    target_catalog, schema_name
+                )
+            return po["effective_flag"]
+        except Exception as e:
+            self.logger.debug(
+                f"Could not read predictive optimization for target {target_table}: {e}",
+                extra={"run_id": self.run_id, "operation": "uc_replication"},
+            )
+            return None
+
+    def _source_clustering_columns(self, source_table: str) -> list[str]:
+        """
+        Current clustering columns of the source, as DESCRIBE DETAIL reports them:
+        one string per column (nested fields dot-joined, dotted names backticked).
+        """
+        detail = self.source_dbops.describe_table_detail(source_table) or {}
+        return [str(entry) for entry in detail.get("clusteringColumns") or []]
 
     def _uc_replicate_sql_st_mv(
         self,

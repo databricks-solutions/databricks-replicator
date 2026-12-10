@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from data_replication.config.models import ReplicationConfig
 from data_replication.providers.replication_provider import ReplicationProvider
 from data_replication.sql_utils import (
     _tokenize,
+    has_cluster_by_auto,
+    parse_clustering_column,
+    rewrite_cluster_by_auto,
     strip_inline_masks_and_row_filters,
     strip_unreplayable_tblproperties,
 )
@@ -185,3 +190,103 @@ class TestCleanTableDdlConfig:
         out = provider._clean_table_ddl(ROW_TRACKING_DDL, "src", "tgt", cfg)
         assert "delta.minWriterVersion" not in out
         assert "'delta.enableRowTracking' = 'true'" in out
+
+
+AUTO_DDL = """CREATE TABLE `src`.`s`.`t` (
+  id BIGINT,
+  auto STRING COMMENT 'CLUSTER BY AUTO')
+USING delta
+CLUSTER BY AUTO
+TBLPROPERTIES (
+  'k' = 'CLUSTER BY AUTO')"""
+
+
+class TestClusterByAuto:
+    @pytest.mark.parametrize(
+        "ddl",
+        [
+            "CREATE TABLE t (a INT) USING delta CLUSTER BY AUTO",
+            "create table t (a int) using delta\ncluster   by\nauto",
+            "CREATE TABLE t (a INT) CLUSTER BY AUTO /* note */ TBLPROPERTIES ('x' = '1')",
+            AUTO_DDL,
+        ],
+    )
+    def test_detects_clause(self, ddl):
+        assert has_cluster_by_auto(ddl)
+
+    @pytest.mark.parametrize(
+        "ddl",
+        [
+            "CREATE TABLE t (a INT) CLUSTER BY (auto)",
+            "CREATE TABLE t (a INT) CLUSTER BY (a)",
+            "CREATE TABLE t (a INT) CLUSTER BY (`auto`)",
+            "CREATE TABLE t (a INT) COMMENT 'CLUSTER BY AUTO' USING delta",
+            "CREATE TABLE t (a INT) -- CLUSTER BY AUTO\nUSING delta",
+            "CREATE TABLE t (auto INT) USING delta",
+            "CREATE TABLE t (a INT) TBLPROPERTIES ('k' = 'CLUSTER BY AUTO')",
+            "CREATE TABLE t (a INT) USING delta",
+        ],
+    )
+    def test_ignores_non_clause(self, ddl):
+        assert not has_cluster_by_auto(ddl)
+
+    def test_rewrite_to_source_clustering_columns(self):
+        out = rewrite_cluster_by_auto(AUTO_DDL, [["id"], ["addr", "city"]])
+        assert (
+            out
+            == """CREATE TABLE `src`.`s`.`t` (
+  id BIGINT,
+  auto STRING COMMENT 'CLUSTER BY AUTO')
+USING delta
+CLUSTER BY (`id`, `addr`.`city`)
+TBLPROPERTIES (
+  'k' = 'CLUSTER BY AUTO')"""
+        )
+
+    def test_rewrite_without_columns_drops_clause(self):
+        out = rewrite_cluster_by_auto(AUTO_DDL, [])
+        assert (
+            out
+            == """CREATE TABLE `src`.`s`.`t` (
+  id BIGINT,
+  auto STRING COMMENT 'CLUSTER BY AUTO')
+USING delta
+TBLPROPERTIES (
+  'k' = 'CLUSTER BY AUTO')"""
+        )
+        assert not has_cluster_by_auto(out)
+
+    def test_rewrite_escapes_backticks_in_column_names(self):
+        out = rewrite_cluster_by_auto(
+            "CREATE TABLE t (a INT) CLUSTER BY AUTO", [["a`b"]]
+        )
+        assert out == "CREATE TABLE t (a INT) CLUSTER BY (`a``b`)"
+
+    def test_rewrite_quotes_dotted_column_name_as_one_part(self):
+        out = rewrite_cluster_by_auto(
+            "CREATE TABLE t (a INT) CLUSTER BY AUTO", [["my.col"]]
+        )
+        assert out == "CREATE TABLE t (a INT) CLUSTER BY (`my.col`)"
+
+    def test_rewrite_is_noop_without_clause(self):
+        ddl = "CREATE TABLE t (a INT) CLUSTER BY (a)"
+        assert rewrite_cluster_by_auto(ddl, [["x"]]) == ddl
+
+
+class TestParseClusteringColumn:
+    """DESCRIBE DETAIL clusteringColumns entries are strings: nested fields are
+    dot-joined and names containing dots are backticked."""
+
+    @pytest.mark.parametrize(
+        "entry, parts",
+        [
+            ("a", ["a"]),
+            ("addr.city", ["addr", "city"]),
+            ("`my.col`", ["my.col"]),
+            ("`a``b`.c", ["a`b", "c"]),
+            ("addr.`x.y`", ["addr", "x.y"]),
+            ("`addr`.`city`", ["addr", "city"]),
+        ],
+    )
+    def test_splits_on_dots_outside_backticks(self, entry, parts):
+        assert parse_clustering_column(entry) == parts

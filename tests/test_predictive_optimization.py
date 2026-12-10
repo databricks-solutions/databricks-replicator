@@ -13,6 +13,7 @@ from databricks.sdk.service.catalog import (
     EffectivePredictiveOptimizationFlag,
     EffectivePredictiveOptimizationFlagInheritedFromType,
     EnablePredictiveOptimization,
+    SchemaInfo,
     TableInfo,
 )
 from databricks.sdk.service.catalog import TableType as SdkTableType
@@ -308,3 +309,61 @@ class TestPrecedence:
         p.target_dbops.get_table_predictive_optimization.assert_called_once_with(
             "`tgt`.`s`.`t`"
         )
+
+
+# ---------- DatabricksOperations.get_schema_predictive_optimization ----------
+# New tables inherit their PO flag from the schema, so CLUSTER BY AUTO decisions
+# need the schema's effective flag before the table exists.
+
+
+class TestDbOpsSchemaRead:
+    def test_inherited_enable_from_catalog(self):
+        wc = MagicMock(name="workspace_client")
+        wc.schemas.get.return_value = SchemaInfo(
+            effective_predictive_optimization_flag=EffectivePredictiveOptimizationFlag(
+                value=EnablePredictiveOptimization.ENABLE,
+                inherited_from_name="cat",
+                inherited_from_type=EffectivePredictiveOptimizationFlagInheritedFromType.CATALOG,
+            ),
+        )
+        ops = DatabricksOperations(spark=None, workspace_client=wc)
+        assert ops.get_schema_predictive_optimization("cat", "s") == {
+            "table_type": None,
+            "effective_flag": "ENABLE",
+            "inherited_from_name": "cat",
+            "inherited_from_type": "CATALOG",
+        }
+        wc.schemas.get.assert_called_once_with("cat.s")
+
+    def test_dotted_schema_name_is_passed_as_given(self):
+        wc = MagicMock(name="workspace_client")
+        wc.schemas.get.return_value = SchemaInfo()
+        ops = DatabricksOperations(spark=None, workspace_client=wc)
+        ops.get_schema_predictive_optimization("cat", "my.s")
+        wc.schemas.get.assert_called_once_with("cat.my.s")
+
+    def test_disable_set_directly(self):
+        wc = MagicMock(name="workspace_client")
+        wc.schemas.get.return_value = SchemaInfo(
+            effective_predictive_optimization_flag=EffectivePredictiveOptimizationFlag(
+                value=EnablePredictiveOptimization.DISABLE
+            ),
+        )
+        ops = DatabricksOperations(spark=None, workspace_client=wc)
+        result = ops.get_schema_predictive_optimization("cat", "s")
+        assert result["effective_flag"] == "DISABLE"
+        assert result["inherited_from_name"] is None
+
+    def test_missing_flag_reads_as_none(self):
+        wc = MagicMock(name="workspace_client")
+        wc.schemas.get.return_value = SchemaInfo()
+        ops = DatabricksOperations(spark=None, workspace_client=wc)
+        assert (
+            ops.get_schema_predictive_optimization("cat", "s")["effective_flag"] is None
+        )
+
+    def test_requires_workspace_client(self):
+        with pytest.raises(ValueError):
+            DatabricksOperations(
+                spark=None, workspace_client=None
+            ).get_schema_predictive_optimization("cat", "s")
