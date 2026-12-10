@@ -17,16 +17,12 @@ from data_replication.utils import merge_models_recursive, recursive_substitute
 class ExecuteAt(str, Enum):
     """Enumeration for where to execute certain operations."""
 
-    model_config = ConfigDict(extra="forbid")
-
     SOURCE = "source"
     TARGET = "target"
 
 
 class TableType(str, Enum):
     """Enumeration of supported table types."""
-
-    model_config = ConfigDict(extra="forbid")
 
     MANAGED = "managed"
     STREAMING_TABLE = "streaming_table"
@@ -38,7 +34,6 @@ class TableType(str, Enum):
 class VolumeType(str, Enum):
     """Enumeration of supported volume types."""
 
-    model_config = ConfigDict(extra="forbid")
     MANAGED = "managed"
     EXTERNAL = "external"
     ALL = "all"
@@ -47,7 +42,6 @@ class VolumeType(str, Enum):
 class AuthType(str, Enum):
     """Enumeration of authentication types."""
 
-    model_config = ConfigDict(extra="forbid")
     PAT = "pat"
     OAUTH = "oauth"
 
@@ -82,7 +76,6 @@ class PredictiveOptimizationCheck(str, Enum):
 class UCObjectType(str, Enum):
     """Enumeration of Unity Catalog object types for replication."""
 
-    model_config = ConfigDict(extra="forbid")
     CATALOG = "catalog"
     CATALOG_TAG = "catalog_tag"
     SCHEMA = "schema"
@@ -112,7 +105,6 @@ class UCObjectType(str, Enum):
 class CredentialType(str, Enum):
     """Enumeration of supported credential types for storage credentials."""
 
-    model_config = ConfigDict(extra="forbid")
     AWS = "aws"
     AZURE_ACCESS_CONNECTOR = "azure_access_connector"
     AZURE_MANAGED_IDENTITY = "azure_managed_identity"

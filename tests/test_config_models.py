@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
+from enum import Enum
+
 import pytest
 from pydantic import ValidationError
 
+from data_replication.config import models as models_module
 from data_replication.config.models import (
     AuditConfig,
     BackupConfig,
@@ -21,12 +25,98 @@ from data_replication.config.models import (
     TableConfig,
     TableType,
     TargetCatalogConfig,
+    UCObjectType,
     VolumeConfig,
     VolumeFilesReplicationConfig,
     VolumeType,
 )
 
 # ---------- Enums ----------
+
+_ENUM_CLASSES = [
+    obj
+    for _, obj in inspect.getmembers(models_module, inspect.isclass)
+    if issubclass(obj, Enum) and obj.__module__ == models_module.__name__
+]
+
+# Exact members of every enum in config/models.py. Enums not listed here still get
+# the generic checks in test_enum_members_are_only_real_values.
+_EXPECTED_ENUM_MEMBERS = {
+    "ExecuteAt": {"SOURCE": "source", "TARGET": "target"},
+    "TableType": {
+        "MANAGED": "managed",
+        "STREAMING_TABLE": "streaming_table",
+        "EXTERNAL": "external",
+        "MATERIALIZED_VIEW": "materialized_view",
+        "ALL": "all",
+    },
+    "VolumeType": {"MANAGED": "managed", "EXTERNAL": "external", "ALL": "all"},
+    "AuthType": {"PAT": "pat", "OAUTH": "oauth"},
+    "PredictiveOptimizationCheck": {"OFF": "off", "WARN": "warn", "FAIL": "fail"},
+    "UCObjectType": {
+        "CATALOG": "catalog",
+        "CATALOG_TAG": "catalog_tag",
+        "SCHEMA": "schema",
+        "SCHEMA_TAG": "schema_tag",
+        "VIEW": "view",
+        "TABLE": "table",
+        "VOLUME": "volume",
+        "VOLUME_TAG": "volume_tag",
+        "TABLE_TAG": "table_tag",
+        "COLUMN_TAG": "column_tag",
+        "TABLE_COMMENT": "table_comment",
+        "COLUMN_COMMENT": "column_comment",
+        "STORAGE_CREDENTIAL": "storage_credential",
+        "EXTERNAL_LOCATION": "external_location",
+        "TAG_POLICY": "tag_policy",
+        "CATALOG_GRANT": "catalog_grant",
+        "SCHEMA_GRANT": "schema_grant",
+        "TABLE_GRANT": "table_grant",
+        "VOLUME_GRANT": "volume_grant",
+        "FUNCTION": "function",
+        "FUNCTION_GRANT": "function_grant",
+        "MATERIALIZED_VIEW": "materialized_view",
+        "STREAMING_TABLE": "streaming_table",
+        "ALL": "all",
+    },
+    "CredentialType": {
+        "AWS": "aws",
+        "AZURE_ACCESS_CONNECTOR": "azure_access_connector",
+        "AZURE_MANAGED_IDENTITY": "azure_managed_identity",
+        "GCP_SERVICE_ACCOUNT": "gcp_service_account",
+    },
+    "WarehouseType": {"PRO": "PRO", "CLASSIC": "CLASSIC"},
+    "ClusterSize": {
+        "TWO_X_SMALL": "2X-Small",
+        "X_SMALL": "X-Small",
+        "SMALL": "Small",
+        "MEDIUM": "Medium",
+        "LARGE": "Large",
+        "X_LARGE": "X-Large",
+        "TWO_X_LARGE": "2X-Large",
+        "THREE_X_LARGE": "3X-Large",
+        "FOUR_X_LARGE": "4X-Large",
+    },
+}
+
+
+def test_enum_discovery_finds_config_enums():
+    assert UCObjectType in _ENUM_CLASSES
+    assert len(_ENUM_CLASSES) >= len(_EXPECTED_ENUM_MEMBERS)
+
+
+@pytest.mark.parametrize("enum_cls", _ENUM_CLASSES, ids=lambda c: c.__name__)
+def test_enum_members_are_only_real_values(enum_cls):
+    # Generic: a stray Pydantic `model_config = ConfigDict(...)` inside an Enum shows up
+    # as a lowercase member named "model_config" with a stringified dict as its value.
+    for name, member in enum_cls.__members__.items():
+        assert name == name.upper(), f"{enum_cls.__name__}.{name} is not a real member"
+        assert isinstance(member.value, str)
+        assert "extra" not in member.value, f"{enum_cls.__name__}.{name} leaked config"
+
+    expected = _EXPECTED_ENUM_MEMBERS.get(enum_cls.__name__)
+    if expected is not None:
+        assert {m.name: m.value for m in enum_cls} == expected
 
 
 def test_credential_type_values():
