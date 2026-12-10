@@ -1259,7 +1259,11 @@ class ProviderFactory:
                             self.logger.info(
                                 f"Tag policy {target_tag_key} already up to date"
                             )
-                        result_warning = "; ".join(plan.warnings) or None
+                        result_warning = (
+                            "WARNING: " + "; ".join(plan.warnings)
+                            if plan.warnings
+                            else None
+                        )
                         details = {
                             "source_tag_key": source_tag_key,
                             "target_tag_key": target_tag_key,
@@ -1307,8 +1311,9 @@ class ProviderFactory:
                             end_time=end_time.isoformat(),
                             duration_seconds=duration,
                             details=details,
-                            # Warnings (e.g. failed assignment check) stay visible
-                            # in the audit table and summary while status is success.
+                            # Warnings (e.g. failed assignment check) stay visible in
+                            # the per-object audit row while status is success; the
+                            # "WARNING: " prefix separates them from real errors.
                             error_message=result_warning,
                         )
                     )

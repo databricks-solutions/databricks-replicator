@@ -29,7 +29,7 @@ audit_config:
 | start_time | TIMESTAMP | Operation start time |
 | end_time | TIMESTAMP | Operation end time |
 | duration_seconds | DOUBLE | Operation duration in seconds |
-| error_message | STRING | Error message if operation failed |
+| error_message | STRING | Error message if operation failed. On `success` rows it may hold a `WARNING: `-prefixed warning (e.g. tag policies); filter on `status`, not on `error_message IS NOT NULL` |
 | details | STRING | Additional operation details in json string|
 | attempt_number | INT | Current retry attempt number |
 | max_attempts | INT | Maximum allowed retry attempts configured |
