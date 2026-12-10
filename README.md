@@ -110,6 +110,7 @@ The system automatically handles Streaming Tables complexities:
 - Export legacy ST backing tables to share or add DPM ST backing tables to share
 - Constructs backing table path using pipeline ID
 - Deep clone ST backing tables rather than ST tables directly
+- Optional `streaming_table_replication_mode: dml` (or `--st-replication-mode dml`): DELETE + INSERT into the existing target ST from the shared ST, with optional filter and intermediate staging for replay. No backing table shares needed. See <a href=./docs/config_features.md>Streaming Table DML Mode</a> for the downstream `skipChangeCommits` and full refresh warnings
 
 ### UC Metadata Replication
 Replicate UC metadata

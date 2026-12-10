@@ -551,6 +551,57 @@ class DatabricksOperations:
 
         raise TableNotFoundError(f"Table {table_name} does not exist")
 
+    def get_latest_commit(self, table_name: str) -> Optional[dict]:
+        """
+        Latest commit of a Delta table (used to record versions after DML).
+
+        Returns:
+            None when the table has no history, otherwise a dict with ``version``,
+            ``operation`` and ``num_output_rows`` (the operationMetrics value; None
+            when Delta did not report it).
+        """
+        rows = self.spark.sql(
+            f"DESCRIBE HISTORY {quote_table_name(table_name)} LIMIT 1"
+        ).collect()
+        if not rows:
+            return None
+        row = rows[0]
+        metrics = row["operationMetrics"] or {}
+        output_rows = metrics.get("numOutputRows")
+        return {
+            "version": int(row["version"]),
+            "operation": row["operation"],
+            "num_output_rows": int(output_rows) if output_rows is not None else None,
+        }
+
+    def get_table_columns(self, table_name: str) -> List[dict]:
+        """Column name, type string and nullability from the plan (no data read)."""
+        fields = self.spark.table(quote_table_name(table_name)).schema.fields
+        return [
+            {
+                "name": f.name,
+                "type": f.dataType.simpleString(),
+                "nullable": bool(f.nullable),
+            }
+            for f in fields
+        ]
+
+    def get_identity_columns_without_explicit_insert(
+        self, table_name: str
+    ) -> List[str]:
+        """
+        Identity columns that reject explicit values on INSERT (GENERATED ALWAYS).
+
+        Read from the column metadata of a plan analysis (no data read). Delta sets
+        ``delta.identity.allowExplicitInsert`` to False for GENERATED ALWAYS columns.
+        """
+        fields = self.spark.table(quote_table_name(table_name)).schema.fields
+        return [
+            f.name
+            for f in fields
+            if f.metadata.get("delta.identity.allowExplicitInsert") is False
+        ]
+
     def get_latest_clone_commit(self, table_name: str) -> Optional[dict]:
         """
         Return the most recent CLONE commit among a table's last

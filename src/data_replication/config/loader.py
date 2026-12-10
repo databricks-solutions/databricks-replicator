@@ -50,6 +50,7 @@ class ConfigLoader:
         volume_delete_checkpoint_override: str = None,
         volume_autoloader_options_override: str = None,
         volume_streaming_timeout_secs_override: int = None,
+        streaming_table_replication_mode_override: str = None,
         environment_name: str = None,
         env_path: str = None,
     ) -> ReplicationSystemConfig:
@@ -449,6 +450,28 @@ class ConfigLoader:
                 existing_volume_config, volume_overrides
             )
             config_data["replication_config"]["volume_config"] = merged_volume_config
+
+        # Streaming table replication mode override: applied wherever a
+        # replication_config is already defined (system, catalog, schema, table).
+        # Levels without one inherit from above, so none is created here (a
+        # backup-only catalog must not gain a replication_config).
+        if streaming_table_replication_mode_override is not None:
+
+            def _set_st_mode(holder: dict) -> None:
+                rc = holder.get("replication_config")
+                if isinstance(rc, dict):
+                    rc["streaming_table_replication_mode"] = (
+                        streaming_table_replication_mode_override
+                    )
+
+            _set_st_mode(config_data)
+            for catalog in config_data.get("target_catalogs") or []:
+                _set_st_mode(catalog)
+                for schema in catalog.get("target_schemas") or []:
+                    _set_st_mode(schema)
+                    for table in schema.get("tables") or []:
+                        if isinstance(table, dict):
+                            _set_st_mode(table)
 
         try:
             config = ReplicationSystemConfig(**config_data)

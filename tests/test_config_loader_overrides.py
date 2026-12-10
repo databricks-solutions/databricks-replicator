@@ -412,3 +412,68 @@ def test_load_environments_config_invalid_schema(tmp_path):
     p.write_text(yaml.safe_dump({"version": "1.0", "environments": {"x": {"a": 1}}}))
     with pytest.raises(ConfigurationError, match="Invalid environments"):
         ConfigLoader.load_environments_config(p)
+
+
+class TestStreamingTableModeOverride:
+    def test_applies_to_every_level_that_defines_replication_config(self, tmp_path):
+        cfg = _cfg(
+            replication_config={
+                "enabled": True,
+                "streaming_table_replication_mode": "backing_table_clone",
+            },
+            target_catalogs=[
+                {
+                    "catalog_name": "c1",
+                    "replication_config": {"enabled": True},
+                    "target_schemas": [
+                        {
+                            "schema_name": "s",
+                            "replication_config": {"enabled": True},
+                            "tables": [
+                                {
+                                    "table_name": "t",
+                                    "replication_config": {"enabled": True},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        )
+        config = _load(
+            _write(tmp_path, cfg),
+            streaming_table_replication_mode_override="dml",
+        )
+        cat = config.target_catalogs[0]
+        table = cat.target_schemas[0].tables[0]
+        for rc in (
+            config.replication_config,
+            cat.replication_config,
+            cat.target_schemas[0].replication_config,
+            table.replication_config,
+        ):
+            assert rc.streaming_table_replication_mode.value == "dml"
+
+    def test_does_not_create_replication_config_where_none_exists(self, tmp_path):
+        # A catalog without replication_config (backup-only) must stay that way.
+        cfg = _cfg(
+            target_catalogs=[
+                {"catalog_name": "c1", "backup_config": {"enabled": True}},
+            ],
+        )
+        del cfg["replication_config"]
+        config = _load(
+            _write(tmp_path, cfg),
+            streaming_table_replication_mode_override="dml",
+        )
+        assert config.target_catalogs[0].replication_config is None
+
+    def test_no_override_keeps_yaml_value(self, tmp_path):
+        cfg = _cfg(
+            replication_config={
+                "enabled": True,
+                "streaming_table_replication_mode": "dml",
+            },
+        )
+        config = _load(_write(tmp_path, cfg))
+        assert config.replication_config.streaming_table_replication_mode.value == "dml"

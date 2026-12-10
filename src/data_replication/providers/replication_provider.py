@@ -6,9 +6,10 @@ streaming tables, materialized views, and intermediate catalogs.
 """
 
 import re
+from copy import deepcopy
 from datetime import datetime, timezone
 from time import sleep
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from databricks.sdk.service.catalog import VolumeType
 from databricks.sdk.service.sql import (
@@ -27,8 +28,12 @@ from data_replication.function_ddl import (
 from ..config.models import (
     PredictiveOptimizationCheck,
     ReplicationConfig,
+    RetryConfig,
     RunResult,
     SchemaConfig,
+    StreamingTableDmlConfig,
+    StreamingTableDmlSource,
+    StreamingTableReplicationMode,
     TableConfig,
     TableType,
     UCObjectType,
@@ -38,6 +43,7 @@ from ..constants import (
     DICT_FOR_CREATION_VOLUME,
     DICT_FOR_UPDATE_VOLUME,
     PO_ENABLED_ON_TARGET,
+    SKIP_PROCESSED_TABLES,
 )
 from ..exceptions import ReplicationError, TableNotFoundError
 from ..sql_utils import (
@@ -47,6 +53,15 @@ from ..sql_utils import (
     strip_inline_masks_and_row_filters,
     strip_unreplayable_tblproperties,
 )
+from ..streaming_table_dml import (
+    build_delete_sql,
+    build_insert_sql,
+    build_nonempty_probe_sql,
+    build_probe_sql,
+    build_stage_sql,
+    column_type_problems,
+    columns_match,
+)
 from ..utils import (
     create_spark_session,
     create_workspace_client,
@@ -54,6 +69,7 @@ from ..utils import (
     get_workspace_url_from_host,
     map_cloud_url,
     merge_maps,
+    merge_models_recursive,
     recursive_substitute,
     replace_cloud_url,
     retry_with_logging,
@@ -395,6 +411,112 @@ class ReplicationProvider(BaseProvider):
             self.audit_logger.log_results(results)
         return results
 
+    def _target_is_streaming_table(self, target_table: str) -> bool:
+        """True when the target exists and is a streaming table (target side only)."""
+        if not self.spark.catalog.tableExists(target_table):
+            return False
+        return (
+            str(self.db_ops.get_table_type(target_table)).upper() == "STREAMING_TABLE"
+        )
+
+    def _effective_replication_config(self, schema_config, table_config=None):
+        """Replication config after catalog, schema and (optionally) table merges."""
+        merged = merge_models_recursive(deepcopy(self.catalog_config), schema_config)
+        if table_config is not None:
+            merged = merge_models_recursive(merged, table_config)
+        return merged.replication_config
+
+    def _is_handled(self, schema_name: str, table_name: str) -> bool:
+        """Tables already processed in this run or shared are skipped, as in discovery."""
+        catalog = self.catalog_config.catalog_name
+        if SKIP_PROCESSED_TABLES and (
+            f"{schema_name}.{table_name}" in self.processed_objects
+            or f"{catalog}.{schema_name}.{table_name}" in self.completed_objects
+        ):
+            return True
+        return f"{self.catalog_name}.{schema_name}.{table_name}" in self.shared_tables
+
+    def _get_tables(self, schema_config, table_list):
+        """
+        Discover tables; replayed (source: intermediate) streaming tables skip the shared catalog.
+
+        A replay reads only the intermediate copy, so a configured replayed table whose
+        target is a streaming table is kept without the shared-catalog type filter. Other
+        replayed tables go through normal discovery, but a source that is not visible
+        raises (loud failure of the schema) instead of being dropped silently. Metadata
+        (uc_object_types) runs keep the base discovery unchanged.
+        """
+        if not table_list or self.catalog_config.uc_object_types:
+            return super()._get_tables(schema_config, table_list)
+        schema_name = schema_config.schema_name
+        excluded = {t.table_name for t in (schema_config.exclude_tables or [])}
+        replay, shared = [], []
+        for table_config in table_list:
+            cfg = self._effective_replication_config(schema_config, table_config)
+            if cfg is not None and self._replays_from_intermediate(cfg):
+                replay.append((table_config, cfg))
+            else:
+                shared.append(table_config)
+        if not replay:
+            return super()._get_tables(schema_config, table_list)
+
+        kept_replay = []
+        for table_config, cfg in replay:
+            name = table_config.table_name
+            if name in excluded or self._is_handled(schema_name, name):
+                continue
+            target = f"`{self.catalog_config.catalog_name}`.`{schema_name}`.`{name}`"
+            if self._target_is_streaming_table(target):
+                kept_replay.append(table_config)
+                continue
+            # Not a streaming table target: normal path, which needs the source.
+            source = f"`{cfg.source_catalog}`.`{schema_name}`.`{name}`"
+            if not self.spark.catalog.tableExists(source):
+                raise TableNotFoundError(
+                    f"Replay source {source} is not visible and target {target} is not "
+                    "a streaming table, so the table cannot be replicated"
+                )
+            shared.append(table_config)
+
+        kept = super()._get_tables(schema_config, shared) if shared else []
+        return kept + kept_replay
+
+    def _get_schemas(self):
+        """
+        Explicit schemas whose effective config replays from the intermediate copy are
+        kept without a shared-catalog check, so a missing or revoked share cannot drop
+        them silently. Their tables are then reported per table.
+        """
+        schemas = self.catalog_config.target_schemas
+        if not schemas:
+            return super()._get_schemas()
+        excluded = {s.schema_name for s in (self.catalog_config.exclude_schemas or [])}
+        replay_names = {
+            s.schema_name
+            for s in schemas
+            if self._replays_from_intermediate(self._effective_replication_config(s))
+        }
+        if not replay_names:
+            return super()._get_schemas()
+        others = [s for s in schemas if s.schema_name not in replay_names]
+        checked = {}
+        if others:
+            saved = self.catalog_config.target_schemas
+            try:
+                self.catalog_config.target_schemas = others
+                checked = {c.schema_name: c for c in super()._get_schemas()}
+            finally:
+                self.catalog_config.target_schemas = saved
+        result = []
+        for schema in schemas:
+            if schema.schema_name in excluded:
+                continue
+            if schema.schema_name in replay_names:
+                result.append(schema)
+            elif schema.schema_name in checked:
+                result.append(checked[schema.schema_name])
+        return result
+
     def _replicate_table(
         self,
         schema_name: str,
@@ -430,12 +552,24 @@ class ReplicationProvider(BaseProvider):
         po_details = None
 
         try:
+            # Replay from the intermediate copy never reads the shared source, so it is
+            # routed before any check on the shared table (the source may be gone).
+            if self._replays_from_intermediate(
+                replication_config
+            ) and self._target_is_streaming_table(target_table):
+                return self._replicate_streaming_table_dml(
+                    schema_name, table_config, source_table, target_table, start_time
+                )
             # Check if source table exists
             if not self.spark.catalog.tableExists(source_table):
                 raise TableNotFoundError(f"Source table does not exist: {source_table}")
 
             # Get source table type to determine replication strategy
             source_table_type = self.db_ops.get_table_type(source_table)
+            if self._uses_streaming_table_dml(source_table_type, replication_config):
+                return self._replicate_streaming_table_dml(
+                    schema_name, table_config, source_table, target_table, start_time
+                )
             if source_table_type.upper() == "STREAMING_TABLE":
                 table_exists = False
                 # For streaming tables, check if DPM backing table catalog is specified and use it as source if the table exists there
@@ -750,6 +884,453 @@ class ReplicationProvider(BaseProvider):
                     max_attempts=max_attempts,
                 )
             ]
+
+    @staticmethod
+    def _uses_streaming_table_dml(source_table_type, replication_config) -> bool:
+        """DML mode applies to streaming tables only; other types keep deep clone."""
+        return (
+            str(source_table_type).upper() == "STREAMING_TABLE"
+            and replication_config.streaming_table_replication_mode
+            == StreamingTableReplicationMode.DML
+        )
+
+    @staticmethod
+    def _replays_from_intermediate(replication_config) -> bool:
+        """True when config resolves to dml with source: intermediate (no shared read)."""
+        dml = replication_config.streaming_table_dml
+        return (
+            replication_config.streaming_table_replication_mode
+            == StreamingTableReplicationMode.DML
+            and dml is not None
+            and dml.source == StreamingTableDmlSource.INTERMEDIATE
+        )
+
+    def _probe_streaming_table_dml(
+        self, table: str, filter_expression: Optional[str]
+    ) -> None:
+        """Resolve the table, then the filter, without reading rows (plan analysis only)."""
+        try:
+            self.spark.sql(build_probe_sql(table, None)).schema
+        except Exception as e:
+            raise ReplicationError(f"{table} is not readable: {e}") from e
+        if filter_expression:
+            try:
+                self.spark.sql(build_probe_sql(table, filter_expression)).schema
+            except Exception as e:
+                raise ReplicationError(
+                    f"filter_expression is not valid on {table}: {e}"
+                ) from e
+
+    def _check_streaming_table_dml(
+        self,
+        source_table: str,
+        target_table: str,
+        intermediate_table: Optional[str],
+        from_intermediate: bool,
+        use_intermediate: bool,
+        filter_expression: Optional[str],
+    ) -> Tuple[str, List[str]]:
+        """Every check that must pass before the first DML statement.
+
+        Returns the table the INSERT reads from and the source column names.
+        """
+        if from_intermediate:
+            if not intermediate_table:
+                raise ReplicationError(
+                    "streaming_table_dml source: intermediate requires intermediate_catalog"
+                )
+            if not self.spark.catalog.tableExists(intermediate_table):
+                raise ReplicationError(
+                    f"Intermediate table {intermediate_table} does not exist; "
+                    "a replay needs an earlier run with use_intermediate: true"
+                )
+            read_table = intermediate_table
+        else:
+            if use_intermediate and not intermediate_table:
+                raise ReplicationError(
+                    "streaming_table_dml use_intermediate requires intermediate_catalog"
+                )
+            read_table = source_table
+
+        self._probe_streaming_table_dml(read_table, filter_expression)
+
+        if not self.spark.catalog.tableExists(target_table):
+            raise ReplicationError(
+                f"Target {target_table} must exist as a streaming table before "
+                "dml replication (it is never created by this mode)"
+            )
+        target_type = self.db_ops.get_table_type(target_table)
+        if str(target_type).upper() != "STREAMING_TABLE":
+            raise ReplicationError(
+                f"Target {target_table} is {target_type}, not a streaming table; "
+                "dml mode only writes into an existing streaming table"
+            )
+
+        source_columns = self.db_ops.get_table_fields(read_table)
+        target_columns = self.db_ops.get_table_fields(target_table)
+        if not columns_match(source_columns, target_columns):
+            raise ReplicationError(
+                f"Column mismatch between {read_table} {source_columns} and "
+                f"{target_table} {target_columns}; dml mode requires identical column lists"
+            )
+        type_problems = column_type_problems(
+            self.db_ops.get_table_columns(read_table),
+            self.db_ops.get_table_columns(target_table),
+            check_nullability=not from_intermediate,
+        )
+        if type_problems:
+            raise ReplicationError(
+                f"Column types or nullability differ between {read_table} and "
+                f"{target_table} ({'; '.join(type_problems)}); dml mode needs identical "
+                "types, and it cannot write a nullable source into a NOT NULL target"
+            )
+
+        # Delta rejects explicit values for GENERATED ALWAYS identity columns. Checked
+        # here because DELETE commits before INSERT: a failing INSERT would leave the
+        # target empty.
+        identity_columns = self.db_ops.get_identity_columns_without_explicit_insert(
+            target_table
+        )
+        if identity_columns:
+            raise ReplicationError(
+                f"Target {target_table} has GENERATED ALWAYS identity column(s) "
+                f"{identity_columns}; explicit INSERT values are rejected by Delta, "
+                "so dml mode cannot copy them"
+            )
+
+        self._probe_streaming_table_dml(target_table, filter_expression)
+        return read_table, source_columns
+
+    def _execute_streaming_table_dml(self, statements: List[str], retry, results: list):
+        """Run statements in order as one retried unit; record each result in ``results``.
+
+        ``results[i]`` holds statement i's rows once it returns, so after a failure the
+        caller can tell whether the DELETE committed. Returns (ok, last_exception,
+        attempt, max_attempts). Retrying the DELETE+INSERT pair converges (a full or
+        filtered replace is idempotent), and INSERT is always last.
+        """
+
+        @retry_with_logging(retry, self.logger)
+        def operation():
+            for i, statement in enumerate(statements):
+                self.logger.debug(
+                    f"Executing streaming table dml statement: {statement}",
+                    extra={"run_id": self.run_id, "operation": "replication"},
+                )
+                results[i] = self.spark.sql(statement).collect()
+            return True
+
+        return operation()
+
+    def _latest_commit_or_empty(self, table: str) -> dict:
+        """Latest commit of a table for the audit record; never fails a committed run."""
+        try:
+            return self.db_ops.get_latest_commit(table) or {}
+        except Exception as e:
+            self.logger.warning(
+                f"Could not read the latest commit of {table}: {e}",
+                extra={"run_id": self.run_id, "operation": "replication"},
+            )
+            return {}
+
+    def _delete_outcome(self, pre_commit: dict, target_table: str):
+        """
+        Whether a DELETE whose client call raised committed: True, False, or "unknown".
+
+        A later latest commit than the pre-DELETE one means the DELETE committed. If either
+        commit cannot be read, the outcome is "unknown", never claimed as unchanged.
+        """
+        post_commit = self._latest_commit_or_empty(target_table)
+        before = pre_commit.get("version")
+        after = post_commit.get("version")
+        if before is None or after is None:
+            return "unknown"
+        return after != before
+
+    def _ensure_source_not_empty(self, read_table: str) -> None:
+        """Refuse a full replace from an empty source (it would delete every target row)."""
+        try:
+            rows = self.spark.sql(build_nonempty_probe_sql(read_table)).collect()
+        except Exception as e:
+            raise ReplicationError(
+                f"Could not check that {read_table} is non-empty before a full replace: {e}"
+            ) from e
+        if not rows:
+            raise ReplicationError(
+                f"{read_table} is empty: refusing a full replace, which would delete "
+                "every target row. Set streaming_table_dml.allow_empty_source: true to "
+                "replace the target with an empty source, or add a filter_expression"
+            )
+
+    @staticmethod
+    def _first_row_count(outputs, *names) -> Optional[int]:
+        """First integer metric from the first result row (None when not reported)."""
+        if not outputs:
+            return None
+        row = outputs[0][0] if outputs[0] else None
+        if row is None:
+            return None
+        for name in names:
+            try:
+                value = row[name]
+            except Exception:
+                continue
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        return None
+
+    def _replicate_streaming_table_dml(
+        self,
+        schema_name: str,
+        table_config: TableConfig,
+        source_table: str,
+        target_table: str,
+        start_time: datetime,
+    ) -> List[RunResult]:
+        """Replicate a streaming table into the existing target ST with DELETE + INSERT.
+
+        Checks run first (no DML if any fails). With use_intermediate the shared rows are
+        staged in the intermediate catalog; source: intermediate replays from that copy and
+        never touches the shared table. Each run records statements, row counts, Delta
+        versions and the phase reached in details.
+        """
+        replication_config = table_config.replication_config
+        dml = replication_config.streaming_table_dml or StreamingTableDmlConfig()
+        table_name = table_config.table_name
+        target_catalog = self.catalog_config.catalog_name
+        retry = table_config.retry
+        max_attempts = retry.max_attempts
+        filter_expression = dml.filter_expression
+        from_intermediate = dml.source == StreamingTableDmlSource.INTERMEDIATE
+        use_intermediate = dml.use_intermediate is True
+        # None means "not set": keep the default (delete on), never silently skip it.
+        delete_before_insert = dml.delete_before_insert is not False
+        allow_empty_source = dml.allow_empty_source is True
+        full_replace = delete_before_insert and filter_expression is None
+        intermediate_table = (
+            f"`{replication_config.intermediate_catalog}`.`{schema_name}`.`{table_name}`"
+            if replication_config.intermediate_catalog
+            else None
+        )
+        # Insert-only runs are not retried: a committed INSERT whose client-side collect()
+        # raised would be inserted again. With the DELETE, a retry converges.
+        dml_retry = (
+            retry
+            if delete_before_insert
+            else RetryConfig(
+                max_attempts=1, retry_delay_seconds=retry.retry_delay_seconds
+            )
+        )
+        details = {
+            "target_table": target_table,
+            "source_table": source_table,
+            "table_type": "STREAMING_TABLE",
+            "replication_mode": StreamingTableReplicationMode.DML.value,
+            "delete_before_insert": delete_before_insert,
+            "delete_committed": False,
+            "deleted_rows": None,
+            "inserted_rows": None,
+            "filter_expression": filter_expression,
+            "use_intermediate": use_intermediate,
+            "source": (dml.source or StreamingTableDmlSource.SHARED).value,
+            "allow_empty_source": allow_empty_source,
+            "intermediate_table": (
+                intermediate_table if (use_intermediate or from_intermediate) else None
+            ),
+            "intermediate_catalog": replication_config.intermediate_catalog,
+            "phase": "precheck",
+            "statements": [],
+        }
+        attempt = 1
+        try:
+            read_table, columns = self._check_streaming_table_dml(
+                source_table,
+                target_table,
+                intermediate_table,
+                from_intermediate,
+                use_intermediate,
+                filter_expression,
+            )
+            if (
+                full_replace
+                and not allow_empty_source
+                and use_intermediate
+                and not from_intermediate
+            ):
+                # Before staging: an empty staged copy would overwrite a good one.
+                self._ensure_source_not_empty(read_table)
+
+            if use_intermediate and not from_intermediate:
+                details["phase"] = "stage"
+                stage_sql = build_stage_sql(
+                    intermediate_table, source_table, columns, filter_expression
+                )
+                details["statements"].append(stage_sql)
+                stage_results = [None]
+                ok, last_exception, attempt, max_attempts = (
+                    self._execute_streaming_table_dml([stage_sql], retry, stage_results)
+                )
+                if not ok:
+                    raise ReplicationError(
+                        f"Staging into {intermediate_table} failed after {max_attempts} "
+                        f"attempts: {last_exception}"
+                    )
+
+            if use_intermediate or from_intermediate:
+                commit = self._latest_commit_or_empty(intermediate_table)
+                details["intermediate_version"] = commit.get("version")
+                details["intermediate_rows"] = commit.get("num_output_rows")
+
+            # Staged rows are the source of the INSERT; otherwise read_table is the shared
+            # ST, or the intermediate table on replay.
+            read_for_insert = (
+                intermediate_table
+                if use_intermediate and not from_intermediate
+                else read_table
+            )
+            if full_replace and not allow_empty_source:
+                # The table the INSERT reads, probed right before the DELETE.
+                self._ensure_source_not_empty(read_for_insert)
+            statements = []
+            if delete_before_insert:
+                statements.append(build_delete_sql(target_table, filter_expression))
+            statements.append(
+                build_insert_sql(
+                    target_table, read_for_insert, columns, filter_expression
+                )
+            )
+            details["phase"] = "dml"
+            details["statements"].extend(statements)
+            pre_delete_commit = (
+                self._latest_commit_or_empty(target_table)
+                if delete_before_insert
+                else {}
+            )
+            results = [None] * len(statements)
+            ok, last_exception, attempt, max_attempts = (
+                self._execute_streaming_table_dml(statements, dml_retry, results)
+            )
+            if delete_before_insert and results[0] is not None:
+                details["delete_committed"] = True
+                details["deleted_rows"] = self._first_row_count(
+                    results[:1], "num_deleted_rows", "num_affected_rows"
+                )
+            elif delete_before_insert and not ok:
+                # The DELETE raised client-side: ask the table whether it committed.
+                details["delete_committed"] = self._delete_outcome(
+                    pre_delete_commit, target_table
+                )
+            if not ok:
+                message = (
+                    f"DML replication failed after {max_attempts} attempts on "
+                    f"{target_table}: {last_exception}"
+                )
+                if details["delete_committed"] is True:
+                    details["target_state"] = (
+                        "The target may be missing the replaced rows: the DELETE "
+                        "committed and the INSERT did not. Re-run the replication to "
+                        "restore them"
+                    )
+                    message += f". {details['target_state']}"
+                elif details["delete_committed"] == "unknown":
+                    details["target_state"] = (
+                        "The DELETE outcome could not be verified, so the target may be "
+                        "missing the replaced rows. Re-run the replication to restore them"
+                    )
+                    message += f". {details['target_state']}"
+                raise ReplicationError(message)
+            # DELETE and INSERT report counts as num_affected_rows on DBSQL / Spark Connect;
+            # num_deleted_rows / num_inserted_rows are accepted if present.
+            details["inserted_rows"] = self._first_row_count(
+                results[-1:], "num_inserted_rows", "num_affected_rows"
+            )
+
+            commit = self._latest_commit_or_empty(target_table)
+            details["target_version"] = commit.get("version")
+            details["target_operation"] = commit.get("operation")
+            details["target_rows"] = self._count_target_rows(target_table)
+            details["count_check"] = None
+            if (
+                full_replace
+                and details["target_rows"] is not None
+                and details["inserted_rows"] is not None
+            ):
+                matches = details["target_rows"] == details["inserted_rows"]
+                details["count_check"] = "match" if matches else "mismatch"
+                if not matches:
+                    self.logger.warning(
+                        f"Row count mismatch after dml replication of {target_table}: "
+                        f"inserted {details['inserted_rows']}, target has "
+                        f"{details['target_rows']} (the pipeline may have written "
+                        "to the target concurrently)",
+                        extra={"run_id": self.run_id, "operation": "replication"},
+                    )
+            details["phase"] = "done"
+
+            end_time = datetime.now(timezone.utc)
+            self.logger.info(
+                f"DML replication completed: {source_table} -> {target_table} "
+                f"(deleted={details['deleted_rows']}, inserted={details['inserted_rows']})",
+                extra={"run_id": self.run_id, "operation": "replication"},
+            )
+            return [
+                RunResult(
+                    operation_type="replication",
+                    catalog_name=target_catalog,
+                    schema_name=schema_name,
+                    object_name=table_name,
+                    object_type="table",
+                    status="success",
+                    start_time=start_time.isoformat(),
+                    end_time=end_time.isoformat(),
+                    duration_seconds=(end_time - start_time).total_seconds(),
+                    details=details,
+                    attempt_number=attempt,
+                    max_attempts=max_attempts,
+                )
+            ]
+        except Exception as e:
+            end_time = datetime.now(timezone.utc)
+            if not isinstance(e, ReplicationError):
+                e = ReplicationError(f"Replication operation failed: {str(e)}")
+            error_msg = (
+                f"Failed to replicate streaming table {source_table} -> {target_table} "
+                f"in dml mode (phase {details['phase']}): {str(e)}"
+            )
+            self.logger.error(
+                error_msg,
+                extra={"run_id": self.run_id, "operation": "replication"},
+            )
+            return [
+                RunResult(
+                    operation_type="replication",
+                    catalog_name=target_catalog,
+                    schema_name=schema_name,
+                    object_name=table_name,
+                    object_type="table",
+                    status="failed",
+                    start_time=start_time.isoformat(),
+                    end_time=end_time.isoformat(),
+                    duration_seconds=(end_time - start_time).total_seconds(),
+                    error_message=error_msg,
+                    details=details,
+                    attempt_number=attempt,
+                    max_attempts=max_attempts,
+                )
+            ]
+
+    def _count_target_rows(self, target_table: str) -> Optional[int]:
+        """Row count of the target ST for the count check (None if unreadable)."""
+        try:
+            rows = self.spark.sql(f"SELECT count(*) AS n FROM {target_table}").collect()
+            value = rows[0]["n"]
+        except Exception as e:
+            self.logger.warning(
+                f"Could not count rows of {target_table}: {e}",
+                extra={"run_id": self.run_id, "operation": "replication"},
+            )
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     def _get_replicated_versions(self, target_table: str) -> Optional[dict]:
         """Source and target versions of the deep clone that produced ``target_table``.

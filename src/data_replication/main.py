@@ -237,6 +237,9 @@ def main():
             volume_autoloader_options_override=getattr(
                 args, "volume_autoloader_options", None
             ),
+            streaming_table_replication_mode_override=getattr(
+                args, "st_replication_mode", None
+            ),
             volume_streaming_timeout_secs_override=getattr(
                 args, "volume_streaming_timeout_secs", None
             ),
