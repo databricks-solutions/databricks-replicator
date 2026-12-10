@@ -740,3 +740,27 @@ class TestReviewRoundTwo:
         [r] = p._replicate_table("s", _dml())
         assert r.status == "failed"
         assert _dml_statements(log) == []
+
+
+class TestEffectiveConfigInheritance:
+    def test_catalog_level_replay_reaches_table_config(self):
+        from data_replication.config.models import (
+            ReplicationConfig,
+            SchemaConfig,
+            StreamingTableDmlConfig,
+            TableConfig,
+        )
+
+        p = make_provider(
+            replication_config=ReplicationConfig(
+                enabled=True,
+                source_catalog="src",
+                streaming_table_replication_mode="dml",
+                intermediate_catalog="inter",
+                streaming_table_dml=StreamingTableDmlConfig(source="intermediate"),
+            )
+        )
+        cfg = p._effective_replication_config(
+            SchemaConfig(schema_name="s"), TableConfig(table_name="t")
+        )
+        assert p._replays_from_intermediate(cfg)

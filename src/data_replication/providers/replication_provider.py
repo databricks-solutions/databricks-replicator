@@ -423,7 +423,7 @@ class ReplicationProvider(BaseProvider):
         """Replication config after catalog, schema and (optionally) table merges."""
         merged = merge_models_recursive(deepcopy(self.catalog_config), schema_config)
         if table_config is not None:
-            merged = merge_models_recursive(deepcopy(schema_config), table_config)
+            merged = merge_models_recursive(merged, table_config)
         return merged.replication_config
 
     def _is_handled(self, schema_name: str, table_name: str) -> bool:
