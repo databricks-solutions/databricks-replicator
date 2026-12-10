@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from databricks.connect import DatabricksSession
 from databricks.sdk import WorkspaceClient
@@ -60,10 +60,14 @@ from ..exceptions import (
     ReplicationError,
     SparkSessionError,
 )
+from ..retry_failed import RetryPlan
 
 
 class BaseProvider(ABC):
     """Base provider class with shared functionality for data replication operations."""
+
+    # Class-level default so providers built without __init__ (tests) work.
+    retry_plan: Optional[RetryPlan] = None
 
     def __init__(
         self,
@@ -79,6 +83,7 @@ class BaseProvider(ABC):
         audit_logger: Optional[AuditLogger] = None,
         completed_run_results: Optional[List[RunResult]] = None,
         principal_mapping: Optional[dict] = None,
+        retry_plan: Optional[RetryPlan] = None,
     ):
         """
         Initialize the base provider.
@@ -104,6 +109,8 @@ class BaseProvider(ABC):
         self.timeout_seconds = self.catalog_config.concurrency.timeout_seconds
         self.cloud_url_mapping = cloud_url_mapping
         self.principal_mapping = principal_mapping
+        # --retry-failed-only: limit processing to the failed objects of a run.
+        self.retry_plan = retry_plan
         self.audit_logger = audit_logger
         self.catalog_name: Optional[str] = None
         self.source_spark = None
@@ -131,6 +138,52 @@ class BaseProvider(ABC):
         Setup operation-specific catalogs. Override in subclasses as needed.
         Default implementation does nothing.
         """
+
+    def _retry_catalog_names(self) -> List[str]:
+        """Catalog names this provider's audit rows may carry.
+
+        Replication, reconciliation and container failures write the target name
+        (catalog_config.catalog_name). Backup writes the source name that
+        setup_operation_catalogs returns (self.catalog_name), which differs when
+        source_catalog is renamed. Retry lookups match either name.
+        """
+        names = [self.catalog_config.catalog_name]
+        if self.catalog_name and self.catalog_name not in names:
+            names.append(self.catalog_name)
+        return names
+
+    def _retry_in_scope(self, check: Callable[[str], bool]) -> bool:
+        """True when no retry is active, or ``check`` holds for an audited catalog name."""
+        if self.retry_plan is None:
+            return True
+        return any(check(name) for name in self._retry_catalog_names())
+
+    def _retry_includes_catalog(self) -> bool:
+        return self._retry_in_scope(lambda c: self.retry_plan.includes_catalog(c))
+
+    def _retry_includes_schema(self, schema_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.includes_schema(c, schema_name)
+        )
+
+    def _retry_schema_has_scope(self, schema_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.schema_has_scope(c, schema_name)
+        )
+
+    def _retry_includes_object(self, schema_name: str, object_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.includes_object(c, schema_name, object_name)
+        )
+
+    def _audit_results(self, results: List[RunResult]) -> None:
+        """Write container-failure rows. Never raises: a failed audit write must not abort the run."""
+        try:
+            self.audit_logger.log_results(results)
+        except Exception as audit_error:
+            self.logger.warning(
+                f"Failed to audit failure for {results[0].catalog_name}: {audit_error}"
+            )
 
     def _handle_exception(
         self,
@@ -177,9 +230,13 @@ class BaseProvider(ABC):
             error_msg = f"Unexpected error {context} {catalog_name}.{schema_name}.{object_name}: {str(e)}"
             self.logger.error(error_msg)
 
-        return self._create_failed_result(
+        results = self._create_failed_result(
             catalog_name, schema_name, object_name, object_type, error_msg, start_time
         )
+        # These failures are not audited anywhere else, so record them here.
+        if self.audit_logger is not None:
+            self._audit_results(results)
+        return results
 
     @abstractmethod
     def process_table(
@@ -269,10 +326,17 @@ class BaseProvider(ABC):
                 },
             )
 
+            # Retry runs process catalog-level UC objects only if they failed.
+            catalog_in_scope = self._retry_includes_catalog()
+
             # Replicate catalog if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog()
                 results.extend(run_result)
@@ -287,9 +351,13 @@ class BaseProvider(ABC):
                     return results
 
             # Replicate catalog tags if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG_TAG in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG_TAG in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog_tags()
                 results.extend(run_result)
@@ -304,9 +372,13 @@ class BaseProvider(ABC):
                     return results
 
             # Replicate catalog grants if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG_GRANT in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG_GRANT in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog_grants()
                 results.extend(run_result)
@@ -424,11 +496,16 @@ class BaseProvider(ABC):
                 uc_object_types_schema_processed = (
                     uc_object_types_catalog_processed.copy()
                 )
+                schema_in_scope = self._retry_includes_schema(schema_config.schema_name)
 
                 # Replicate schema if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema(schema_config)
                     results.extend(run_result)
@@ -443,9 +520,13 @@ class BaseProvider(ABC):
                         continue
 
                 # Replicate schema tags if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA_TAG in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA_TAG in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema_tags(schema_config)
                     results.extend(run_result)
@@ -460,9 +541,13 @@ class BaseProvider(ABC):
                         continue
 
                 # Replicate schema grants if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA_GRANT in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA_GRANT in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema_grants(schema_config)
                     results.extend(run_result)
@@ -622,6 +707,13 @@ class BaseProvider(ABC):
         self.logger.debug(f"Processing with config: {self.catalog_config}")
         schema_table_list = []
         schema_volume_list = []
+        if not self._retry_schema_has_scope(schema_config.schema_name):
+            # Retry: nothing under this schema needs work. Listing it could fail
+            # again (e.g. on a permanently missing table) for no benefit.
+            self.logger.info(
+                f"Skipping schema {schema_config.schema_name} on retry: no failed objects"
+            )
+            return results, schema_table_list, schema_volume_list
         try:
             total_objects = 0
             table_configs = []
@@ -663,6 +755,22 @@ class BaseProvider(ABC):
                 )
             ) or self.catalog_config.volume_types:
                 volume_configs = self._get_volumes(schema_config, schema_config.volumes)
+
+            if self.retry_plan is not None:
+                table_configs = [
+                    t
+                    for t in table_configs
+                    if self._retry_includes_object(
+                        schema_config.schema_name, t.table_name
+                    )
+                ]
+                volume_configs = [
+                    v
+                    for v in volume_configs
+                    if self._retry_includes_object(
+                        schema_config.schema_name, v.volume_name
+                    )
+                ]
 
             total_objects = len(table_configs) + len(volume_configs)
             if total_objects == 0:

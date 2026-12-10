@@ -7,8 +7,10 @@ including backup, delta share, replication, reconciliation, and UC replication.
 """
 
 import os
+import shlex
 import sys
 import time
+from typing import Optional
 
 # Determine the parent directory of the current script for module imports
 EXECUTED_IN_WORKSPACE = False
@@ -60,7 +62,13 @@ def create_logger(config) -> DataReplicationLogger:
 
 
 def run_backup(
-    config, logger, logging_spark, run_id: str, workspace_client: WorkspaceClient
+    config,
+    logger,
+    logging_spark,
+    run_id: str,
+    workspace_client: WorkspaceClient,
+    retry_failed_run_id: Optional[str] = None,
+    include_permanent: bool = False,
 ) -> int:
     """Run only backup operations."""
     if config.audit_config.logging_workspace == "source":
@@ -91,7 +99,15 @@ def run_backup(
             )
 
     backup_factory = ProviderFactory(
-        "backup", config, spark, logging_spark, workspace_client, logger, run_id
+        "backup",
+        config,
+        spark,
+        logging_spark,
+        workspace_client,
+        logger,
+        run_id,
+        retry_failed_run_id=retry_failed_run_id,
+        include_permanent=include_permanent,
     )
     summary = backup_factory.run_backup_operations()
 
@@ -104,7 +120,13 @@ def run_backup(
 
 
 def run_replication(
-    config, logger, logging_spark, run_id: str, workspace_client: WorkspaceClient
+    config,
+    logger,
+    logging_spark,
+    run_id: str,
+    workspace_client: WorkspaceClient,
+    retry_failed_run_id: Optional[str] = None,
+    include_permanent: bool = False,
 ) -> int:
     """Run only replication operations."""
 
@@ -135,7 +157,15 @@ def run_replication(
             )
 
     replication_factory = ProviderFactory(
-        "replication", config, spark, logging_spark, workspace_client, logger, run_id
+        "replication",
+        config,
+        spark,
+        logging_spark,
+        workspace_client,
+        logger,
+        run_id,
+        retry_failed_run_id=retry_failed_run_id,
+        include_permanent=include_permanent,
     )
     summary = replication_factory.run_replication_operations()
 
@@ -148,7 +178,13 @@ def run_replication(
 
 
 def run_reconciliation(
-    config, logger, logging_spark, run_id: str, workspace_client: WorkspaceClient
+    config,
+    logger,
+    logging_spark,
+    run_id: str,
+    workspace_client: WorkspaceClient,
+    retry_failed_run_id: Optional[str] = None,
+    include_permanent: bool = False,
 ) -> int:
     """Run only reconciliation operations."""
     if config.audit_config.logging_workspace == "target":
@@ -178,7 +214,15 @@ def run_reconciliation(
             )
 
     reconciliation_factory = ProviderFactory(
-        "reconciliation", config, spark, logging_spark, workspace_client, logger, run_id
+        "reconciliation",
+        config,
+        spark,
+        logging_spark,
+        workspace_client,
+        logger,
+        run_id,
+        retry_failed_run_id=retry_failed_run_id,
+        include_permanent=include_permanent,
     )
     summary = reconciliation_factory.run_reconciliation_operations()
 
@@ -190,6 +234,52 @@ def run_reconciliation(
 
     logger.info("All reconciliation operations completed successfully")
     return 0
+
+
+# Parsed args that change scope or environment, and the flag that restores each.
+_RETRY_COMMAND_FLAGS = (
+    ("target_catalogs", "-tc"),
+    ("target_schemas", "-ts"),
+    ("target_tables", "-tb"),
+    ("target_volumes", "-tv"),
+    ("schema_table_filter_expression", "-tfe"),
+    ("uc_object_types", "-uc"),
+    ("table_types", "-tt"),
+    ("volume_types", "-vt"),
+    ("concurrency", "-con"),
+    ("logging_level", "-ll"),
+    ("source_host", "--source-host"),
+    ("target_host", "--target-host"),
+    ("volume_max_concurrent_copies", "--volume-max-concurrent-copies"),
+    ("volume_delete_and_reload", "--volume-delete-and-reload"),
+    ("volume_folder_path", "--volume-folder-path"),
+    ("volume_delete_checkpoint", "--volume-delete-checkpoint"),
+    ("volume_autoloader_options", "--volume-autoloader-options"),
+    ("volume_streaming_timeout_secs", "--volume-streaming-timeout-secs"),
+    ("replication_wait_secs", "--replication-wait-secs"),
+    ("environment", "--environment"),
+    ("env_path", "--env-path"),
+    ("profile", "--profile"),
+)
+
+
+def build_retry_command(args, config_path, run_id: str) -> str:
+    """Command line that retries the failed objects of ``run_id`` with the same scope."""
+    parts = [
+        "data-replicator",
+        shlex.quote(str(config_path)),
+        "-o",
+        shlex.quote(str(getattr(args, "operation", "all"))),
+        "--retry-failed-only",
+        shlex.quote(run_id),
+    ]
+    if getattr(args, "include_permanent", False):
+        parts.append("--include-permanent")
+    for attr, flag in _RETRY_COMMAND_FLAGS:
+        value = getattr(args, attr, None)
+        if value is not None and value != "":
+            parts += [flag, shlex.quote(str(value))]
+    return " ".join(parts)
 
 
 def main():
@@ -263,6 +353,11 @@ def main():
         if args.run_id:
             run_id = args.run_id
 
+        if getattr(args, "retry_failed_only", None) and config.audit_config is None:
+            raise ConfigurationError(
+                "--retry-failed-only needs audit_config.audit_table to read failed objects"
+            )
+
         profile = getattr(args, "profile", None)
         w = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
         default_user = w.current_user.me().user_name
@@ -310,6 +405,12 @@ def main():
         )
         logger.info(f"All Operations Begins {'-' * 60}")
 
+        any_failed = False
+        retry_kwargs = dict(
+            retry_failed_run_id=getattr(args, "retry_failed_only", None),
+            include_permanent=getattr(args, "include_permanent", False),
+        )
+
         if "all" in operations or "backup" in operations:
             # Check if backup is configured
             backup_catalogs = [
@@ -324,7 +425,9 @@ def main():
                     f"Running backup operations for {len(backup_catalogs)} catalogs"
                 )
 
-                run_backup(config, logger, logging_spark, run_id, w)
+                any_failed |= bool(
+                    run_backup(config, logger, logging_spark, run_id, w, **retry_kwargs)
+                )
                 logger.info(f"Backup Ends {'-' * 60}")
             elif "backup" in operations:
                 logger.info("Backup disabled or No catalogs configured for backup")
@@ -358,7 +461,11 @@ def main():
                     f"{len(replication_catalogs)} catalogs"
                 )
 
-                run_replication(config, logger, logging_spark, run_id, w)
+                any_failed |= bool(
+                    run_replication(
+                        config, logger, logging_spark, run_id, w, **retry_kwargs
+                    )
+                )
                 logger.info(f"Replication Ends {'-' * 60}")
             elif "replication" in operations:
                 logger.info(
@@ -380,7 +487,11 @@ def main():
                     f"{len(reconciliation_catalogs)} catalogs"
                 )
 
-                run_reconciliation(config, logger, logging_spark, run_id, w)
+                any_failed |= bool(
+                    run_reconciliation(
+                        config, logger, logging_spark, run_id, w, **retry_kwargs
+                    )
+                )
                 logger.info(f"Reconciliation Ends {'-' * 60}")
             elif "reconciliation" in operations:
                 logger.info(
@@ -390,6 +501,11 @@ def main():
         logger.info(
             f"All Operations Ends. Check log with run_id {run_id} in {config.audit_config.audit_table} at {logging_workspace_url} {'-' * 30}"
         )
+        if any_failed:
+            logger.info(
+                "Some objects failed. Retry only the failed objects with: "
+                + build_retry_command(args, config_path, run_id)
+            )
 
     except ConfigurationError as e:
         logger.error(f"Configuration error: {e}")

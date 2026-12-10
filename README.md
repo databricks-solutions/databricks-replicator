@@ -124,6 +124,7 @@ Replicate UC metadata
 ### Robust Logging & Error Handling
 - Configurable retry logic with exponential backoff
 - Graceful degradation where operations continue if individual object fail
+- Retry only the failed objects of a previous run (`--retry-failed-only <run_id>`); permanent failures (missing table/schema/catalog, permission denied, unsupported type) are skipped as `skipped_permanent` and not retried
 - Comprehensive error logging with run id and full stack traces
 - All operations tracked in audit tables for monitoring and alerting
 - Print out all executed SQL in DEBUG mode for easy troubleshooting
@@ -193,7 +194,26 @@ data-replicator configs/cross_metastore/volume_defaults.yaml --target-catalogs c
 
 # Use a specific Databricks CLI profile for the default WorkspaceClient authentication
 data-replicator configs/cross_metastore/uc_metadata_defaults.yaml --target-catalogs catalog1 --profile my-profile
+
+# Retry only the objects that failed in an earlier run (same operations and scope).
+# Reads the failed rows of that run from the audit table. The run prints this command when objects fail.
+data-replicator configs/cross_metastore/all_tables_defaults.yaml --target-catalogs catalog1,catalog2 --retry-failed-only <run_id>
+
+# Also retry objects whose failure was permanent (not retried by default)
+data-replicator configs/cross_metastore/all_tables_defaults.yaml --retry-failed-only <run_id> --include-permanent
 ```
+
+Retry semantics:
+- Each failed object gets an `error_code` in the audit table (`error_code` column). Codes: `TABLE_OR_VIEW_NOT_FOUND`, `SCHEMA_NOT_FOUND`, `CATALOG_NOT_FOUND`, `PERMISSION_DENIED`, `UNSUPPORTED_TYPE` (permanent); `PO_ENABLED_ON_TARGET`, `TIMEOUT`, `THROTTLED`, `CONCURRENT_MODIFICATION`, `UNKNOWN` (retryable). Audit rows written before this column existed have no code; their code is derived from `error_message` on retry.
+- With `--retry-failed-only`, an object whose failures are all permanent is written with status `skipped_permanent` and is not processed, unless `--include-permanent` is set.
+- Permanent errors are never retried in-run either: `retry_with_logging` makes one attempt for them.
+- Catalog- and schema-level UC objects (including their tags and grants) are retried as a unit when any of their rows failed. Metastore-level objects (storage credentials, external locations, tag policies) are retried by name: only the names that failed are processed, and a metastore type with no failures is dropped from the run.
+- Failures not tied to one object (a schema or catalog setup failure, an exception that escapes an object, or an aborted operation) put everything under that container in scope on retry. Container failures that are permanent are skipped as a whole.
+- A not-found error on an object is rescued on retry when its parent schema or catalog is also being retried, because the retry recreates the parent first. "Source or target ... does not exist" messages are treated as retryable.
+- Per-object retry granularity: a retried object is reprocessed as a whole (all its steps), not per step.
+- `--include-permanent` requires `--retry-failed-only`. The retry run gets a new run_id unless `--run-id` is given. Run ids for `--retry-failed-only` may contain letters, digits, `_`, `-`, `.` and `:`.
+- The retry command printed at the end of a run repeats the run's scope overrides (`-tc`, `-ts`, `-tb`, `-tv`, `-tfe`, `-uc`, `-tt`, `-vt`, ...), environment and profile.
+
 The solution can be flexibly configured to replicate all or selected objects and data. Some objects such as storage credentials might be created centrally with Terraform instead
 ```bash
 # Replicate Storage credentials, External locations and Tag policies

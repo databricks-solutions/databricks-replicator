@@ -187,3 +187,56 @@ class TestArgumentParser:
         parser = cli_args.setup_argument_parser()
         with pytest.raises(SystemExit):
             parser.parse_args(["cfg.yaml", "--volume-delete-and-reload", "maybe"])
+
+
+class TestRetryFailedOnly:
+    def _ns(self, *extra):
+        parser = cli_args.setup_argument_parser()
+        return parser.parse_args(["cfg.yaml", *extra])
+
+    def test_defaults_off(self):
+        ns = self._ns()
+        assert ns.retry_failed_only is None
+        assert ns.include_permanent is False
+
+    def test_parses_run_id_and_include_permanent(self):
+        ns = self._ns("--retry-failed-only", "run-abc_1", "--include-permanent")
+        assert ns.retry_failed_only == "run-abc_1"
+        assert ns.include_permanent is True
+        cli_args.validate_args(ns)  # valid combination
+
+    def test_include_permanent_requires_retry_failed_only(self):
+        with pytest.raises(ValueError, match="--include-permanent"):
+            cli_args.validate_args(self._ns("--include-permanent"))
+
+    @pytest.mark.parametrize("bad", ["x' OR 1=1", "run 1", "a;b"])
+    def test_run_id_must_be_plain_identifier(self, bad):
+        with pytest.raises(ValueError, match="--retry-failed-only"):
+            cli_args.validate_args(self._ns("--retry-failed-only", bad))
+
+
+class TestRunIdPattern:
+    @pytest.mark.parametrize("ok", ["nightly.2026-12-10", "run:1", "a_b-c.d:e"])
+    def test_retry_accepts_dot_and_colon(self, ok):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", ok]
+        )
+        cli_args.validate_args(ns)
+
+    @pytest.mark.parametrize("bad", ["run 1", "a'b", "a;b"])
+    def test_retry_rejects_quotes_whitespace_and_separators(self, bad):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", bad]
+        )
+        with pytest.raises(ValueError, match="--retry-failed-only"):
+            cli_args.validate_args(ns)
+
+
+class TestRunIdErrorMessage:
+    def test_error_lists_dot_and_colon(self):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", "a b"]
+        )
+        with pytest.raises(ValueError) as exc:
+            cli_args.validate_args(ns)
+        assert "'.'" in str(exc.value) and "':'" in str(exc.value)

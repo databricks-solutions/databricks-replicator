@@ -3512,6 +3512,16 @@ class ReplicationProvider(BaseProvider):
                 )
             ]
 
+    def _retry_skips_function(
+        self, schema_config: SchemaConfig, function_name: str
+    ) -> bool:
+        """True when a retry run should not process this function."""
+        return self.retry_plan is not None and not self._retry_in_scope(
+            lambda c: self.retry_plan.includes_object(
+                c, schema_config.schema_name, function_name
+            )
+        )
+
     def _uc_replicate_functions(self, schema_config: SchemaConfig) -> List[RunResult]:
         """Replicate all UC functions in a schema by rebuilding their
         CREATE FUNCTION DDL from source metadata (Databricks SDK)."""
@@ -3523,6 +3533,8 @@ class ReplicationProvider(BaseProvider):
                 extra={"run_id": self.run_id, "operation": "uc_replication"},
             )
         for function_name in function_names:
+            if self._retry_skips_function(schema_config, function_name):
+                continue
             results.append(self._uc_replicate_function(schema_config, function_name))
         return results
 
@@ -3633,6 +3645,8 @@ class ReplicationProvider(BaseProvider):
         source_catalog = replication_config.source_catalog
         target_catalog = self.catalog_config.catalog_name
         for function_name in function_names:
+            if self._retry_skips_function(schema_config, function_name):
+                continue
             start_time = datetime.now(timezone.utc)
             source_full = f"{source_catalog}.{schema_name}.{function_name}"
             target_full = f"{target_catalog}.{schema_name}.{function_name}"

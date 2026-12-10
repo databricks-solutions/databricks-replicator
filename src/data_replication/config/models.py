@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from data_replication.error_classification import classify_error_code
 from data_replication.utils import merge_models_recursive, recursive_substitute
 
 
@@ -1129,6 +1130,9 @@ class RunResult(BaseModel):
     details: Optional[dict] = None
     attempt_number: Optional[int] = None
     max_attempts: Optional[int] = None
+    # Stable failure code (see constants.py). Derived from error_message for
+    # failed and skipped_permanent results unless set explicitly.
+    error_code: Optional[str] = None
 
     @field_validator("catalog_name")
     @classmethod
@@ -1141,3 +1145,10 @@ class RunResult(BaseModel):
     def validate_names(cls, v):
         """Convert schema and object names to lowercase."""
         return v.lower() if v else v
+
+    @model_validator(mode="after")
+    def derive_error_code(self):
+        """Classify the error message when a failure has no explicit code."""
+        if self.error_code is None and self.status in ("failed", "skipped_permanent"):
+            self.error_code = classify_error_code(self.error_message)
+        return self

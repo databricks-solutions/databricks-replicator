@@ -105,9 +105,37 @@ DICT_FOR_UPDATE_VOLUME = {
 
 SKIP_PROCESSED_TABLES = True
 
+# RunResult error codes (stored in the audit table's error_code column). Codes
+# are derived from error messages by error_classification.classify_error_code.
 # RunResult error code for a table skipped because predictive optimization is
 # ENABLED on the existing managed target table (predictive_optimization_check=fail).
 PO_ENABLED_ON_TARGET = "PO_ENABLED_ON_TARGET"
+TABLE_OR_VIEW_NOT_FOUND = "TABLE_OR_VIEW_NOT_FOUND"
+SCHEMA_NOT_FOUND = "SCHEMA_NOT_FOUND"
+CATALOG_NOT_FOUND = "CATALOG_NOT_FOUND"
+PERMISSION_DENIED = "PERMISSION_DENIED"
+UNSUPPORTED_TYPE = "UNSUPPORTED_TYPE"
+CONCURRENT_MODIFICATION = "CONCURRENT_MODIFICATION"
+THROTTLED = "THROTTLED"
+TIMEOUT = "TIMEOUT"
+UNKNOWN_ERROR = "UNKNOWN"
+
+# Failures that will not succeed on retry without a change to the source or
+# target. Skipped on --retry-failed-only unless --include-permanent is set, and
+# never retried in-run by retry_with_logging.
+PERMANENT_ERROR_CODES: frozenset = frozenset(
+    {
+        TABLE_OR_VIEW_NOT_FOUND,
+        SCHEMA_NOT_FOUND,
+        CATALOG_NOT_FOUND,
+        PERMISSION_DENIED,
+        UNSUPPORTED_TYPE,
+    }
+)
+
+# RunResult status for a failed object skipped on retry because its error is
+# permanent.
+SKIPPED_PERMANENT_STATUS = "skipped_permanent"
 
 # Table properties that are derived by the Delta engine and cannot (or should
 # not) be replayed in a CREATE statement. Matching is case-insensitive. Entries

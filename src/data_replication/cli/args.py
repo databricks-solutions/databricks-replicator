@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import List
 
 from data_replication.config.models import TableType, UCObjectType, VolumeType
+from data_replication.retry_failed import RUN_ID_PATTERN
 
 
 def parse_comma_delimited_operations(value: str) -> List[str]:
@@ -166,6 +167,16 @@ def validate_args(args) -> None:
             raise ValueError(
                 "When schema-table-filter-expression is provided, target-catalogs must also be provided"
             )
+
+    # Retry-failed-only validation
+    retry_run_id = getattr(args, "retry_failed_only", None)
+    if retry_run_id is not None and not RUN_ID_PATTERN.fullmatch(retry_run_id):
+        raise ValueError(
+            "--retry-failed-only must be a run_id made of letters, digits, '-', '_', '.' or ':', "
+            f"got: {retry_run_id!r}"
+        )
+    if getattr(args, "include_permanent", False) and retry_run_id is None:
+        raise ValueError("--include-permanent requires --retry-failed-only")
 
     # Volume argument validation
     if (
@@ -377,6 +388,23 @@ def setup_argument_parser():
         type=str,
         help="Databricks CLI profile name to use when creating the WorkspaceClient. "
         "If not specified, default authentication is used.",
+    )
+
+    parser.add_argument(
+        "--retry-failed-only",
+        type=str,
+        metavar="RUN_ID",
+        help="Retry only the objects that failed in the given run. Reads the failed "
+        "rows of RUN_ID from the audit table and limits processing to them, keeping "
+        "the same operations and scope. Permanent failures (missing table/schema/"
+        "catalog, permission denied, unsupported type) are recorded as "
+        "skipped_permanent unless --include-permanent is set.",
+    )
+
+    parser.add_argument(
+        "--include-permanent",
+        action="store_true",
+        help="With --retry-failed-only, also retry objects whose failure is permanent.",
     )
 
     parser.add_argument(

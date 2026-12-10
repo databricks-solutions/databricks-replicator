@@ -207,3 +207,193 @@ class TestLogOperation:
         audit.log_operation("x", "c", "s", "o", "t", "failed", now, now, 0.0)
         logger.warning.assert_called_once()
         assert "nope" in logger.warning.call_args[0][0]
+
+
+class TestErrorCodeColumn:
+    def test_create_table_has_error_code_last(self):
+        _, spark, _, _ = _make()
+        create_sql = [
+            c[0][0] for c in spark.sql.call_args_list if "CREATE TABLE" in c[0][0]
+        ]
+        assert (
+            create_sql
+            and "execution_user STRING,\n            error_code STRING" in create_sql[0]
+        )
+
+    def test_existing_table_without_column_gets_alter(self):
+        spark, db_ops, logger = MagicMock(), MagicMock(), MagicMock()
+        spark.table.return_value.columns = ["run_id", "execution_user"]
+        with patch(
+            "data_replication.audit.audit_logger.get_spark_current_user",
+            return_value="u",
+        ):
+            AuditLogger(spark, db_ops, logger, "r", False, "cat.sch.audit")
+        alters = [
+            c[0][0] for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")
+        ]
+        assert alters == ["ALTER TABLE cat.sch.audit ADD COLUMNS (error_code STRING)"]
+        # CREATE still runs after the upgrade (no-op for an existing table).
+        assert "CREATE TABLE IF NOT EXISTS" in spark.sql.call_args_list[-1][0][0]
+
+    def test_existing_table_with_column_is_not_altered(self):
+        spark, db_ops, logger = MagicMock(), MagicMock(), MagicMock()
+        spark.table.return_value.columns = ["run_id", "error_code"]
+        with patch(
+            "data_replication.audit.audit_logger.get_spark_current_user",
+            return_value="u",
+        ):
+            AuditLogger(spark, db_ops, logger, "r", False, "cat.sch.audit")
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]
+
+    def test_missing_table_is_created_without_alter(self):
+        spark, db_ops, logger = MagicMock(), MagicMock(), MagicMock()
+        spark.table.side_effect = RuntimeError("TABLE_OR_VIEW_NOT_FOUND")
+        with patch(
+            "data_replication.audit.audit_logger.get_spark_current_user",
+            return_value="u",
+        ):
+            AuditLogger(spark, db_ops, logger, "r", False, "cat.sch.audit")
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]
+        assert "CREATE TABLE IF NOT EXISTS" in spark.sql.call_args_list[-1][0][0]
+
+    def test_log_results_writes_error_code_as_last_column(self):
+        audit, spark, _, _ = _make()
+        audit.log_results(
+            [
+                _result(status="failed", error_message="[SCHEMA_NOT_FOUND] x"),
+                _result(object_name="t2"),
+            ]
+        )
+        rows = _written_rows(spark)
+        assert rows[0][-1] == "SCHEMA_NOT_FOUND"
+        assert rows[1][-1] is None
+        schema = spark.createDataFrame.call_args[0][1]
+        assert schema.fieldNames()[-1] == "error_code"
+
+    def test_log_results_writes_explicit_skipped_permanent_code(self):
+        audit, spark, _, _ = _make()
+        audit.log_results(
+            [
+                _result(
+                    status="skipped_permanent",
+                    error_message="skipped",
+                    error_code="PERMISSION_DENIED",
+                )
+            ]
+        )
+        assert _written_rows(spark)[0][-1] == "PERMISSION_DENIED"
+
+    def test_log_operation_has_null_error_code(self):
+        audit, spark, _, _ = _make()
+        audit.log_operation(
+            operation_type="replication_summary",
+            catalog_name="ALL",
+            schema_name="ALL",
+            object_name="ALL",
+            object_type="ALL",
+            status="completed",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            end_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            duration_seconds=0.0,
+        )
+        assert _written_rows(spark)[0][-1] is None
+
+
+class TestErrorCodeFallback:
+    """Audit upgrade must never stop the run: fall back to writing without error_code."""
+
+    def _init(self, spark, logger=None):
+        logger = logger or MagicMock()
+        with patch(
+            "data_replication.audit.audit_logger.get_spark_current_user",
+            return_value="u",
+        ):
+            return AuditLogger(
+                spark, MagicMock(), logger, "r", False, "cat.sch.audit"
+            ), logger
+
+    def _cols(self, *names):
+        t = MagicMock()
+        t.columns = list(names)
+        return t
+
+    def test_alter_denied_warns_and_writes_without_error_code(self):
+        spark = MagicMock()
+        spark.table.return_value = self._cols("run_id", "execution_user")
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("PERMISSION_DENIED: MANAGE required"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is False
+        logger.warning.assert_called()
+        audit.log_results(
+            [_result(status="failed", error_message="[SCHEMA_NOT_FOUND] x")]
+        )
+        row = _written_rows(spark)[0]
+        assert len(row) == 17
+        assert "error_code" not in spark.createDataFrame.call_args[0][1].fieldNames()
+
+    def test_concurrent_upgrade_already_exists_recheck_present(self):
+        spark = MagicMock()
+        spark.table.side_effect = [
+            self._cols("run_id"),  # initial probe: column missing
+            self._cols("run_id", "error_code"),  # after "already exists": present
+        ]
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("Column error_code already exists"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is True
+        audit.log_results([_result(status="failed", error_message="boom")])
+        assert len(_written_rows(spark)[0]) == 18
+        assert spark.createDataFrame.call_args[0][1].fieldNames()[-1] == "error_code"
+
+    def test_concurrent_upgrade_already_exists_still_missing_falls_back(self):
+        spark = MagicMock()
+        spark.table.side_effect = [self._cols("run_id"), self._cols("run_id")]
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("already exists"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is False
+
+    def test_table_probe_other_error_writes_without_error_code(self):
+        spark = MagicMock()
+        spark.table.side_effect = RuntimeError("PERMISSION_DENIED on audit catalog")
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is False
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]
+        logger.warning.assert_called()
+        audit.log_operation(
+            operation_type="x",
+            catalog_name="c",
+            schema_name="s",
+            object_name="o",
+            object_type="t",
+            status="failed",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            end_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            duration_seconds=0.0,
+        )
+        assert len(_written_rows(spark)[0]) == 17
+
+    def test_missing_table_keeps_error_code(self):
+        spark = MagicMock()
+        spark.table.side_effect = RuntimeError(
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `c`.`s`.`audit` cannot be found."
+        )
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is True
+
+    def test_healthy_table_keeps_error_code_without_alter(self):
+        spark = MagicMock()
+        spark.table.return_value = self._cols("run_id", "error_code")
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is True
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]

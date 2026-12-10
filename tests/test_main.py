@@ -104,7 +104,15 @@ def test_runner_reuses_logging_spark_when_same_workspace(
     assert rc == 0
     create.assert_not_called()
     factory.assert_called_once_with(
-        op, cfg, logging_spark, logging_spark, "ws", factory.call_args[0][5], "run-1"
+        op,
+        cfg,
+        logging_spark,
+        logging_spark,
+        "ws",
+        factory.call_args[0][5],
+        "run-1",
+        retry_failed_run_id=None,
+        include_permanent=False,
     )
 
 
@@ -302,7 +310,7 @@ def test_main_all_runs_every_enabled_operation_in_order():
     order = []
     with _Main(["all"], _config(catalogs=cats)) as mm:
         for op in ("backup", "replication", "reconciliation"):
-            mm[op].side_effect = lambda *a, _op=op: order.append(_op) or 0
+            mm[op].side_effect = lambda *a, _op=op, **kw: order.append(_op) or 0
         m.main()
     assert order == ["backup", "replication", "reconciliation"]
     # "all" without UC object types waits for Delta Share schemas (default 60s)
@@ -400,3 +408,95 @@ def test_cli_main_import_error_returns_1(capsys):
     with patch.object(builtins, "__import__", side_effect=fake_import):
         assert cli.main() == 1
     assert "no module" in capsys.readouterr().err
+
+
+def test_build_retry_command_carries_scope_and_env():
+    args = _args(environment="dev", env_path="e.yaml", profile="P")
+    args.operation = "backup,replication"
+    cmd = m.build_retry_command(args, "c.yaml", "run-9")
+    assert cmd == (
+        "data-replicator c.yaml -o backup,replication --retry-failed-only run-9 "
+        "--environment dev --env-path e.yaml --profile P"
+    )
+
+
+def test_main_prints_retry_command_when_objects_failed():
+    cats = [_cat("c1", replication=True)]
+    with _Main(["replication"], _config(catalogs=cats), _args(run_id="r-1")) as mm:
+        mm["replication"].return_value = 1
+        m.main()
+    messages = [c.args[0] for c in mm["logger"].return_value.info.call_args_list]
+    assert any("--retry-failed-only r-1" in msg for msg in messages)
+
+
+def test_main_no_retry_hint_when_all_succeeded():
+    cats = [_cat("c1", replication=True)]
+    with _Main(["replication"], _config(catalogs=cats)) as mm:
+        m.main()
+    messages = [c.args[0] for c in mm["logger"].return_value.info.call_args_list]
+    assert not any("--retry-failed-only" in msg for msg in messages)
+
+
+def test_main_retry_requires_audit_config():
+    cfg = _config()
+    cfg.audit_config = None
+    with _Main(["replication"], cfg, _args(retry_failed_only="run-1")) as mm:
+        assert m.main() == 1
+    mm["replication"].assert_not_called()
+
+
+def test_build_retry_command_carries_every_scope_override():
+    import shlex
+
+    args = _args(
+        environment="dev",
+        env_path="e.yaml",
+        profile="P",
+        target_catalogs="c1,c2",
+        target_schemas=None,
+        target_tables="t1,t2",
+        target_volumes="v1",
+        schema_table_filter_expression="table_schema like 'fact_%' AND table_name = 'it''s'",
+        uc_object_types="table,view",
+        table_types="managed",
+        volume_types="managed",
+        concurrency=4,
+        source_host="https://src.example.com",
+        target_host="https://tgt.example.com",
+    )
+    args.operation = "replication"
+    tokens = shlex.split(m.build_retry_command(args, "c.yaml", "run-9"))
+    assert tokens[:6] == [
+        "data-replicator",
+        "c.yaml",
+        "-o",
+        "replication",
+        "--retry-failed-only",
+        "run-9",
+    ]
+    flags = dict(zip(tokens[6::2], tokens[7::2]))
+    assert flags == {
+        "-tc": "c1,c2",
+        "-tb": "t1,t2",
+        "-tv": "v1",
+        "-tfe": "table_schema like 'fact_%' AND table_name = 'it''s'",
+        "-uc": "table,view",
+        "-tt": "managed",
+        "-vt": "managed",
+        "-con": "4",
+        "--source-host": "https://src.example.com",
+        "--target-host": "https://tgt.example.com",
+        "--environment": "dev",
+        "--env-path": "e.yaml",
+        "--profile": "P",
+    }
+
+
+def test_build_retry_command_carries_replication_wait_secs():
+    import shlex
+
+    args = _args(replication_wait_secs=120)
+    args.operation = "replication"
+    tokens = shlex.split(m.build_retry_command(args, "c.yaml", "run-9"))
+    i = tokens.index("--replication-wait-secs")
+    assert tokens[i + 1] == "120"
