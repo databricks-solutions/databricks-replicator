@@ -98,6 +98,7 @@ Flexibility to let the tool setup Delta share infra automatically for you with d
 - Catalog, schema and table flexible selective replication
 - Check <a href=./docs/config_features.md>this</a> for complete config features.
 - Check <a href=./configs/README.yaml>this</a> for available configs with detail descriptions.
+- `data-replicator generate-config` profiles the source tables and writes one validated config per group, sized by table size and count (see [Generating Configs](./docs/config_features.md#generating-configs-generate-config)).
 
 ### Incremental Data Replication
 The system leverages native Deep Clone and Autoloader for incrementality and replication performance

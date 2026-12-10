@@ -175,3 +175,53 @@ concurrency:
 ```
 
 The size probe is also available as a reusable module, `data_replication.size_probe` (`probe_table_sizes`, `classify_size`).
+
+## Generating Configs (`generate-config`)
+
+`data-replicator generate-config` profiles the source tables in scope and writes one replication config per group, sized for the estate. Use it instead of hand-splitting catalogs and schemas into runs.
+
+```bash
+data-replicator generate-config configs/cross_metastore/all_tables_defaults.yaml \
+  --target-catalogs cat1,cat2 \
+  --output-dir configs/generated/ \
+  --max-group-size-gb 2000 --max-group-tables 500 \
+  [--target-schemas s1,s2] [--table-types managed,external,streaming_table] \
+  [--skip-size-probe] [--emit-job-yaml [--job-sequential]] [--dry-run]
+```
+
+The subcommand is dispatched before the replication parser. Making it a real argparse subcommand would turn the config file into a subcommand argument and break `data-replicator <config.yaml> ...`.
+
+**Inputs.** The template supplies everything that is not sized: audit, cloud URL mapping, replication/reconciliation toggles, UC object types and table types, and per-catalog settings. Connections come from `environments.yaml` (`-env`, `--env-path`, `--profile` for the source). Generated files do not contain connection settings, so they stay environment-agnostic. Scope flags (`-tc`, `-ts`, `-tb`, `-tfe`, `-tt`) work as they do for a run.
+
+**Profiling (read-only).** The scope is the same SQL the replicator builds (`data_replication.scope`, shared with `BaseProvider`), evaluated once per catalog against `information_schema.tables`. Sizes come from the #42 probe (`probe_table_sizes`, `DESCRIBE DETAIL`, `--probe-workers` in parallel). Views are not probed. A table whose probe fails is kept, counted by table count, and listed in the summary as unsized. The source catalog is the catalog's own name, or the template's explicit `source_catalog`.
+
+**Grouping.**
+- XL tables (above the third size threshold, default 1 TiB) each get their own group.
+- Streaming tables and materialized views (DLT-backed) are packed into separate groups.
+- Standard tables are bin-packed (first-fit decreasing) by size, capped by `--max-group-size-gb` and `--max-group-tables`. A schema stays together when it fits; otherwise its tables are packed individually. A single table larger than the caps is alone and flagged `over cap`.
+- Size buckets: `--size-thresholds-gb S,M,L` (default `10,100,1024`) define S, M, L and XL (above L).
+
+**Derived settings per group** (the template's values for these keys are replaced):
+
+| Setting | Rule |
+|---|---|
+| `concurrency.max_workers` | `ceil(tables / 4)`, capped by `--max-workers-cap` (default 32). XL groups 1. Streaming groups at most 4. Groups with L/XL tables at most 4. |
+| `concurrency.timeout_seconds` | 1800, or for sized groups `2 x largest table / 100 MiB/s` if larger (assumed throughput, not measured). |
+| `concurrency.largest_first` | true for sized groups with more than one table. |
+| `concurrency.size_buckets` | the S/M/L/XL buckets, only when a multi-table group holds L or XL tables (XL has `max_concurrent: 1`). |
+| `concurrency.skip_size_probe` | true when generated with `--skip-size-probe`. |
+| `retry` | standard 3 attempts / 5 s; streaming 3 / 30 s; XL 5 / 30 s. |
+
+The keys in this table replace the template's values. Other `concurrency` keys (for example `parallel_table_filter`) are copied from the template. The template's `retry` is replaced in every group.
+
+**Scope in the generated files.** A standard group that holds a whole schema lists the schema and `exclude_tables` for its XL and streaming tables. Otherwise the group lists its tables explicitly. Explicit lists are used whenever the template narrows tables by a schema-level `tables`, `exclude_tables` or `table_filter_expression`, or by a catalog-level `schema_table_filter_expression`, because whole-schema entries would then mean something different at run time.
+
+**Outputs** (in `--output-dir`, default `configs/generated`):
+- `<catalog>__group_NN_<kind>.yaml`, one per group, numbered in suggested run order (XL and largest first, streaming last). Every file is validated before anything is written: environment merge, then the Pydantic models. If any group is invalid, nothing is written.
+- `generate_config_summary.md` and `generate_config_summary.csv`: per group, table count, total size, largest table, bucket histogram, derived settings, flags; plus unsized tables and notes.
+- `data_replication_generated.job.yml` with `--emit-job-yaml`: a DAB job with one `spark_python_task` per group (parallel, or chained with `--job-sequential`), based on `resources/data_replication.job.yml`. Paths are relative to the bundle root, so run from there.
+- `--dry-run`: prints the same summary to stdout and writes nothing.
+- `--skip-size-probe`: no `DESCRIBE DETAIL`. Groups are packed by table count and type only. There is no XL isolation, and generated groups disable size-aware scheduling.
+
+**Limits.** Volumes are not counted. Re-profiling and diffing against earlier output, cost estimates, and splitting a single table are out of scope. A template-level `uc_object_types` narrows the profile the same way the replicator does for catalog-level types. Schema-level `uc_object_types` are not used in profiling, so such a template can over-count tables in the summary (the groups themselves still run with the template's settings).
+
