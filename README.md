@@ -272,6 +272,38 @@ databricks bundle validate
 databricks bundle deploy
 ```
 
+## Replication monitoring dashboard
+
+`dashboards/replication_monitoring.lvdash.json` is an AI/BI (Lakeview) dashboard over the audit table (`audit_config.audit_table`). It has pages for Overview, Failures (including "still failing"), Performance, Coverage and Reconciliation, plus a Filters page (run ID, operation type, catalog, schema, object type, status, logged-between) that applies to every page.
+
+**Deploy with the bundle** (`resources/replication_monitoring.dashboard.yml`):
+
+```bash
+databricks bundle deploy -t dev --var warehouse_id=<sql-warehouse-id>
+```
+
+Variables (set in `databricks.yml`, override with `--var`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `audit_catalog` | `data_replication` | Catalog of the audit table |
+| `audit_schema` | `audit` | Schema of the audit table |
+| `warehouse_id` | (required) | SQL warehouse the dashboard runs on |
+| `dashboard_parent_path` | `/Workspace/Users/<you>/replication_dashboards` | Folder the dashboard is created in |
+
+The dashboard reads `<audit_catalog>.<audit_schema>.audit_logging`. The table name is fixed in the dashboard's dataset parameter (`audit_table` = `audit_logging`), so a differently named audit table needs that parameter edited in the JSON before deploying.
+
+**Permissions**: the deploying user needs `CAN USE` on the warehouse and `SELECT` on the audit table. Viewers need the same to see the data.
+
+**Notes on the data**
+
+- Object rows are `replication`, `uc_replication`, `backup` and `reconciliation`. Run summary rows (`*_summary`, object type `ALL`) are excluded from all counts.
+- Failure codes come from `error_code`. Rows written before `error_code` existed use a normalized message prefix (`UNCLASSIFIED: ...`), shown with `code_source = message_prefix`.
+- "Latest" and "still failing" are computed per object over all runs, before the global filters. The date range and other filters then select which of those latest rows are shown.
+- Reconciliation counts are read from `details.reconciliation_results.*` (`row_count_check.source_count`, `missing_data_check.total_missing_rows`, `schema_check.mismatch_count`).
+
+The audit table needs the `error_code` column written by #43; the logger adds it to existing tables on the next run.
+
 ## How to get help
 
 Databricks support doesn't cover this content. For questions or bugs, please open a GitHub issue and the team will help on a best effort basis.
