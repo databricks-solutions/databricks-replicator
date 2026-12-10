@@ -365,6 +365,16 @@ def setup_argument_parser():
     )
 
     parser.add_argument(
+        "--st-replication-mode",
+        type=str,
+        choices=["backing_table_clone", "dml"],
+        help="Streaming table replication mode (overrides streaming_table_replication_mode in the config "
+        "at every level that defines replication_config). backing_table_clone (default): deep clone of the "
+        "backing table. dml: DELETE + INSERT into the existing target streaming table from the shared "
+        "streaming table (see docs/config_features.md)",
+    )
+
+    parser.add_argument(
         "--environment",
         "-env",
         type=str,

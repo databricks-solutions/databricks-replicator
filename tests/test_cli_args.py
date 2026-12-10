@@ -187,3 +187,21 @@ class TestArgumentParser:
         parser = cli_args.setup_argument_parser()
         with pytest.raises(SystemExit):
             parser.parse_args(["cfg.yaml", "--volume-delete-and-reload", "maybe"])
+
+
+class TestStreamingTableModeFlag:
+    def test_default_is_none(self):
+        args = cli_args.setup_argument_parser().parse_args(["cfg.yaml"])
+        assert args.st_replication_mode is None
+
+    def test_accepts_dml(self):
+        args = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--st-replication-mode", "dml"]
+        )
+        assert args.st_replication_mode == "dml"
+
+    def test_rejects_unknown_mode(self):
+        with pytest.raises(SystemExit):
+            cli_args.setup_argument_parser().parse_args(
+                ["cfg.yaml", "--st-replication-mode", "merge"]
+            )

@@ -175,3 +175,46 @@ class TestCommonFieldsAtVersion:
         queries = [c.args[0] for c in spark.sql.call_args_list]
         assert "FROM `src`.`s`.`t` VERSION AS OF 7 LIMIT 0" in queries[0]
         assert "FROM `tgt`.`s`.`t` VERSION AS OF 4 LIMIT 0" in queries[1]
+
+
+class TestLatestCommit:
+    def test_reads_version_operation_and_output_rows(self, ops):
+        o, spark = ops
+        _rows(
+            spark,
+            [
+                {
+                    "version": 7,
+                    "operation": "CREATE OR REPLACE TABLE AS SELECT",
+                    "operationMetrics": {"numOutputRows": "42"},
+                }
+            ],
+        )
+        assert o.get_latest_commit("`c`.`s`.`t`") == {
+            "version": 7,
+            "operation": "CREATE OR REPLACE TABLE AS SELECT",
+            "num_output_rows": 42,
+        }
+        spark.sql.assert_called_once_with("DESCRIBE HISTORY `c`.`s`.`t` LIMIT 1")
+
+    def test_no_history_or_no_metrics(self, ops):
+        o, spark = ops
+        _rows(spark, [])
+        assert o.get_latest_commit("`c`.`s`.`t`") is None
+        _rows(
+            spark,
+            [{"version": 0, "operation": "CREATE TABLE", "operationMetrics": None}],
+        )
+        assert o.get_latest_commit("`c`.`s`.`t`")["num_output_rows"] is None
+
+
+class TestIdentityColumns:
+    def test_only_generated_always_columns_are_reported(self, ops):
+        o, spark = ops
+        always = MagicMock(metadata={"delta.identity.allowExplicitInsert": False})
+        by_default = MagicMock(metadata={"delta.identity.allowExplicitInsert": True})
+        plain = MagicMock(metadata={})
+        always.name, by_default.name, plain.name = "id", "seq", "v"
+        spark.table.return_value.schema.fields = [always, by_default, plain]
+        assert o.get_identity_columns_without_explicit_insert("c.s.t") == ["id"]
+        spark.table.assert_called_once_with("`c`.`s`.`t`")

@@ -1,0 +1,404 @@
+"""ReplicationProvider streaming table DML mode (streaming_table_replication_mode: dml).
+
+Offline: the provider is built with make_provider() and spark.sql is routed by
+statement text. Pre-check failures must show no DELETE / INSERT / CTAS ran.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from tests._replication_fakes import make_provider, table_config
+
+SRC = "`src`.`s`.`t`"
+TGT = "`tgt`.`s`.`t`"
+INTER = "`inter`.`s`.`t`"
+DML_PREFIXES = ("DELETE FROM", "INSERT INTO", "CREATE OR REPLACE TABLE")
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch):
+    monkeypatch.setattr("data_replication.utils.time.sleep", lambda *_: None)
+
+
+class _Row(dict):
+    def asDict(self):
+        return dict(self)
+
+
+class _Result:
+    def __init__(self, rows=None):
+        self._rows = rows or []
+        self.schema = "schema"
+
+    def collect(self):
+        return self._rows
+
+
+def _dml_provider(
+    source_type="STREAMING_TABLE",
+    target_type="STREAMING_TABLE",
+    src_cols=("a", "b"),
+    tgt_cols=("a", "b"),
+    missing=(),
+    fail=None,
+    deleted=3,
+    inserted=5,
+    target_rows=5,
+    identity_columns=(),
+):
+    """Provider wired for the DML path; returns (provider, statement log)."""
+    p = make_provider()
+    p.spark.catalog.tableExists.side_effect = lambda t: t not in missing
+    types = {SRC: source_type, TGT: target_type}
+    p.db_ops.get_table_type.side_effect = lambda t: types.get(t, "MANAGED")
+    p.db_ops.get_table_fields.side_effect = lambda t: (
+        list(tgt_cols) if t == TGT else list(src_cols)
+    )
+    commits = {
+        INTER: {
+            "version": 3,
+            "operation": "CREATE OR REPLACE TABLE AS SELECT",
+            "num_output_rows": 9,
+        },
+        TGT: {"version": 12, "operation": "WRITE", "num_output_rows": None},
+    }
+    p.db_ops.get_latest_commit.side_effect = lambda t: commits.get(t)
+    p.db_ops.get_identity_columns_without_explicit_insert.return_value = list(
+        identity_columns
+    )
+
+    log = []
+
+    def sql(statement):
+        log.append(statement)
+        if fail and fail(statement, log):
+            raise RuntimeError(f"boom: {statement}")
+        if statement.startswith("DELETE FROM"):
+            # Live DBSQL / Spark Connect reports DELETE counts as num_affected_rows.
+            return _Result([_Row(num_affected_rows=deleted)])
+        if statement.startswith("INSERT INTO"):
+            return _Result(
+                [_Row(num_affected_rows=inserted, num_inserted_rows=inserted)]
+            )
+        if "count(*)" in statement:
+            return _Result([_Row(n=target_rows)])
+        return _Result()
+
+    p.spark.sql.side_effect = sql
+    return p, log
+
+
+def _dml_statements(log):
+    return [q for q in log if q.startswith(DML_PREFIXES)]
+
+
+def _dml(max_attempts=2, **dml):
+    return table_config(
+        streaming_table_replication_mode="dml",
+        intermediate_catalog="inter",
+        streaming_table_dml=dml or None,
+        max_attempts=max_attempts,
+    )
+
+
+# ---------- mode selection ----------
+
+
+class TestModeSelection:
+    def test_default_mode_keeps_backing_table_path(self, monkeypatch):
+        p, _ = _dml_provider()
+        dml_path = MagicMock(return_value=[])
+        monkeypatch.setattr(p, "_replicate_streaming_table_dml", dml_path)
+        p._replicate_table("s", table_config(dpm_backing_table_catalog="dpm"))
+        dml_path.assert_not_called()
+
+    def test_dml_mode_on_streaming_table_uses_dml(self, monkeypatch):
+        p, _ = _dml_provider()
+        dml_path = MagicMock(return_value=["sentinel"])
+        monkeypatch.setattr(p, "_replicate_streaming_table_dml", dml_path)
+        out = p._replicate_table("s", _dml())
+        assert out == ["sentinel"]
+        dml_path.assert_called_once()
+
+    def test_dml_mode_ignored_for_managed_source(self, monkeypatch):
+        p, _ = _dml_provider(source_type="MANAGED")
+        dml_path = MagicMock(return_value=[])
+        monkeypatch.setattr(p, "_replicate_streaming_table_dml", dml_path)
+        [r] = p._replicate_table("s", _dml())
+        dml_path.assert_not_called()
+        assert r.details["step1_query"].startswith("CREATE OR REPLACE TABLE")
+
+
+# ---------- DML success paths ----------
+
+
+class TestDmlSuccess:
+    def test_full_replace_deletes_then_inserts_explicit_columns(self):
+        p, log = _dml_provider()
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "success"
+        assert r.object_type == "table"
+        assert _dml_statements(log) == [
+            f"DELETE FROM {TGT}",
+            f"INSERT INTO {TGT} (`a`, `b`) SELECT `a`, `b` FROM {SRC}",
+        ]
+        assert r.details["statements"] == _dml_statements(log)
+        assert r.details["replication_mode"] == "dml"
+        assert r.details["deleted_rows"] == 3
+        assert r.details["inserted_rows"] == 5
+        assert r.details["target_version"] == 12
+        assert r.details["target_table"] == TGT
+        assert r.details["source_table"] == SRC
+        assert r.details["phase"] == "done"
+        assert r.details["count_check"] == "match"
+        assert r.details["target_rows"] == 5
+
+    def test_filter_applies_to_probes_delete_and_insert(self):
+        p, log = _dml_provider()
+        [r] = p._replicate_table("s", _dml(filter_expression="a > 1"))
+        assert r.status == "success"
+        where = " WHERE (a > 1\n)"
+        assert _dml_statements(log) == [
+            f"DELETE FROM {TGT}{where}",
+            f"INSERT INTO {TGT} (`a`, `b`) SELECT `a`, `b` FROM {SRC}{where}",
+        ]
+        assert f"SELECT * FROM {SRC}{where} LIMIT 0" in log
+        assert f"SELECT * FROM {TGT}{where} LIMIT 0" in log
+        # A filtered replace cannot be compared with the target row count.
+        assert r.details["count_check"] is None
+        assert r.details["filter_expression"] == "a > 1"
+
+    def test_delete_before_insert_false_is_insert_only(self):
+        p, log = _dml_provider()
+        [r] = p._replicate_table("s", _dml(delete_before_insert=False))
+        assert r.status == "success"
+        assert [q for q in _dml_statements(log) if q.startswith("DELETE")] == []
+        assert r.details["delete_before_insert"] is False
+        assert r.details["deleted_rows"] is None
+
+    def test_null_delete_setting_defaults_to_delete(self):
+        p, log = _dml_provider()
+        p._replicate_table("s", _dml(delete_before_insert=None))
+        assert _dml_statements(log)[0] == f"DELETE FROM {TGT}"
+
+    def test_count_mismatch_warns_but_succeeds(self):
+        p, _ = _dml_provider(target_rows=4, inserted=5)
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "success"
+        assert r.details["count_check"] == "mismatch"
+        assert any(
+            "count" in c.args[0].lower() for c in p.logger.warning.call_args_list
+        )
+
+    def test_missing_row_counts_are_none_not_mocks(self):
+        p, log = _dml_provider()
+
+        # Engines that report no counts must not leak objects into the details.
+        def sql(statement):
+            log.append(statement)
+            return (
+                _Result([_Row()]) if statement.startswith(DML_PREFIXES) else _Result()
+            )
+
+        p.spark.sql.side_effect = sql
+        [r] = p._replicate_table("s", _dml())
+        assert r.details["inserted_rows"] is None
+        assert r.details["deleted_rows"] is None
+        assert r.details["count_check"] is None
+
+
+# ---------- intermediate staging and replay ----------
+
+
+class TestIntermediate:
+    def test_use_intermediate_stages_then_loads_from_intermediate(self):
+        p, log = _dml_provider()
+        [r] = p._replicate_table("s", _dml(use_intermediate=True))
+        assert r.status == "success"
+        assert _dml_statements(log) == [
+            f"CREATE OR REPLACE TABLE {INTER} AS SELECT `a`, `b` FROM {SRC}",
+            f"DELETE FROM {TGT}",
+            f"INSERT INTO {TGT} (`a`, `b`) SELECT `a`, `b` FROM {INTER}",
+        ]
+        assert r.details["intermediate_table"] == INTER
+        assert r.details["intermediate_version"] == 3
+        assert r.details["intermediate_rows"] == 9
+        assert r.details["use_intermediate"] is True
+
+    def test_staging_applies_filter_once(self):
+        p, log = _dml_provider()
+        p._replicate_table("s", _dml(use_intermediate=True, filter_expression="a > 1"))
+        stage = [q for q in log if q.startswith("CREATE OR REPLACE")][0]
+        assert stage.endswith(f"FROM {SRC} WHERE (a > 1\n)")
+
+    def test_source_intermediate_replays_without_reading_share(self):
+        p, log = _dml_provider(missing=())
+        [r] = p._replicate_table("s", _dml(source="intermediate"))
+        assert r.status == "success"
+        assert not any(SRC in q for q in log)
+        assert not any(q.startswith("CREATE OR REPLACE") for q in log)
+        assert _dml_statements(log)[-1] == (
+            f"INSERT INTO {TGT} (`a`, `b`) SELECT `a`, `b` FROM {INTER}"
+        )
+        assert r.details["source"] == "intermediate"
+        assert r.details["intermediate_version"] == 3
+
+    def test_replay_without_existing_intermediate_fails_before_dml(self):
+        p, log = _dml_provider(missing=(INTER,))
+        [r] = p._replicate_table("s", _dml(source="intermediate"))
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert "does not exist" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_replay_requires_intermediate_catalog(self):
+        p, log = _dml_provider()
+        cfg = table_config(
+            streaming_table_replication_mode="dml",
+            streaming_table_dml={"source": "intermediate"},
+        )
+        [r] = p._replicate_table("s", cfg)
+        assert r.status == "failed"
+        assert "requires intermediate_catalog" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_use_intermediate_requires_intermediate_catalog(self):
+        p, log = _dml_provider()
+        cfg = table_config(
+            streaming_table_replication_mode="dml",
+            streaming_table_dml={"use_intermediate": True},
+        )
+        [r] = p._replicate_table("s", cfg)
+        assert r.status == "failed"
+        assert "use_intermediate requires intermediate_catalog" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_stage_failure_stops_before_dml(self):
+        p, log = _dml_provider(
+            fail=lambda s, _log: s.startswith("CREATE OR REPLACE"),
+        )
+        [r] = p._replicate_table("s", _dml(max_attempts=1, use_intermediate=True))
+        assert r.status == "failed"
+        assert "Staging into" in r.error_message
+        assert not any(q.startswith(("DELETE", "INSERT")) for q in log)
+
+
+# ---------- pre-checks: nothing may run before they pass ----------
+
+
+class TestPreChecks:
+    def _assert_precheck_failure(self, p, log, message):
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert message in r.error_message
+        assert _dml_statements(log) == []
+        return r
+
+    def test_target_missing(self):
+        p, log = _dml_provider(missing=(TGT,))
+        self._assert_precheck_failure(p, log, "must exist as a streaming table")
+
+    def test_target_is_not_a_streaming_table(self):
+        p, log = _dml_provider(target_type="MATERIALIZED_VIEW")
+        self._assert_precheck_failure(
+            p, log, "is MATERIALIZED_VIEW, not a streaming table"
+        )
+
+    def test_column_mismatch_fails_even_without_enforce_schema(self):
+        p, log = _dml_provider(tgt_cols=("a", "c"))
+        cfg = table_config(streaming_table_replication_mode="dml", enforce_schema=False)
+        [r] = p._replicate_table("s", cfg)
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert "Column mismatch" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_unreadable_source(self):
+        p, log = _dml_provider(
+            fail=lambda s, _log: s == f"SELECT * FROM {SRC} LIMIT 0",
+        )
+        self._assert_precheck_failure(p, log, f"{SRC} is not readable")
+
+    def test_filter_invalid_on_source(self):
+        p, log = _dml_provider(
+            fail=lambda s, _log: s.startswith(f"SELECT * FROM {SRC} WHERE"),
+        )
+        cfg = _dml(filter_expression="nope = 1")
+        [r] = p._replicate_table("s", cfg)
+        assert r.status == "failed"
+        assert "filter_expression is not valid on" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_filter_invalid_on_target(self):
+        p, log = _dml_provider(
+            fail=lambda s, _log: s.startswith(f"SELECT * FROM {TGT} WHERE"),
+        )
+        [r] = p._replicate_table("s", _dml(filter_expression="nope = 1"))
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert f"filter_expression is not valid on {TGT}" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_unexpected_error_is_failed_result_not_raised(self):
+        p, log = _dml_provider()
+        p.spark.catalog.tableExists.side_effect = RuntimeError("catalog down")
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert "catalog down" in r.error_message
+        assert _dml_statements(log) == []
+
+
+# ---------- failures during DML ----------
+
+
+class TestDmlFailures:
+    def test_delete_retried_as_a_unit(self):
+        calls = {"n": 0}
+
+        def fail(statement, _log):
+            if statement.startswith("DELETE"):
+                calls["n"] += 1
+                return calls["n"] == 1
+            return False
+
+        p, log = _dml_provider(fail=fail)
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "success"
+        assert r.attempt_number == 2
+        # DELETE was retried, then INSERT ran exactly once.
+        assert [q for q in _dml_statements(log) if q.startswith("DELETE")] == [
+            f"DELETE FROM {TGT}",
+            f"DELETE FROM {TGT}",
+        ]
+        assert [q for q in _dml_statements(log) if q.startswith("INSERT")] == [
+            f"INSERT INTO {TGT} (`a`, `b`) SELECT `a`, `b` FROM {SRC}",
+        ]
+
+    def test_insert_failure_is_failed_in_dml_phase(self):
+        p, _ = _dml_provider(fail=lambda s, _log: s.startswith("INSERT"))
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["phase"] == "dml"
+        assert "DML replication failed after 2 attempts" in r.error_message
+        assert r.attempt_number == 2
+
+
+class TestIdentityGuard:
+    def test_generated_always_identity_blocks_before_delete(self):
+        # DELETE commits before INSERT, so a rejected INSERT would empty the target.
+        p, log = _dml_provider(identity_columns=("id",))
+        [r] = p._replicate_table("s", _dml())
+        assert r.status == "failed"
+        assert r.details["phase"] == "precheck"
+        assert "identity column(s) ['id']" in r.error_message
+        assert _dml_statements(log) == []
+
+    def test_intermediate_table_recorded_only_when_used(self):
+        p, _ = _dml_provider()
+        [r] = p._replicate_table("s", _dml())
+        assert r.details["intermediate_table"] is None
+        assert r.details["intermediate_catalog"] == "inter"
