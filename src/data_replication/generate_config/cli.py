@@ -42,13 +42,15 @@ from data_replication.generate_config.render import (
     render_job_yaml,
     render_summary_csv,
     render_summary_markdown,
+    schema_settings_from,
     table_narrowing,
     template_catalog,
     validate_group_document,
 )
 
 DEFAULT_OUTPUT_DIR = "configs/generated"
-GENERATED_GROUP_RE = re.compile(r"^.+__group_\d{2}_(standard|streaming|xl)\.yaml$")
+# Catalog names become file-name prefixes, so only characters safe in file names.
+CATALOG_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 JOB_FILE_NAME = "data_replication_generated.job.yml"
 SUMMARY_MD = "generate_config_summary.md"
 SUMMARY_CSV = "generate_config_summary.csv"
@@ -143,7 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clean",
         action="store_true",
-        help="remove previous generated group files (<catalog>__group_NN_<kind>.yaml) from --output-dir",
+        help=(
+            "remove previous generated group files (<catalog>__group_NN_<kind>.yaml) for the "
+            f"catalogs in this run, and a previous {JOB_FILE_NAME} when not emitting one"
+        ),
     )
     parser.add_argument(
         "--job-sequential",
@@ -241,15 +246,27 @@ def _write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _stale_group_files(out: Path, expected: Sequence[str]) -> List[str]:
-    """Previous generated group files (by name pattern) that this run did not produce."""
+def _stale_group_files(
+    out: Path, catalogs: Sequence[str], expected: Sequence[str]
+) -> List[str]:
+    """Previous group files of these catalogs that this run did not produce.
+
+    Matched per catalog, so another catalog's files in the same directory are left
+    alone, and any group index width is recognised.
+    """
     if not out.is_dir():
         return []
     current = set(expected)
+    patterns = [
+        re.compile(rf"{re.escape(c)}__group_\d{{2,}}_(standard|streaming|xl)\.yaml")
+        for c in catalogs
+    ]
     return sorted(
         p.name
         for p in out.iterdir()
-        if p.is_file() and GENERATED_GROUP_RE.match(p.name) and p.name not in current
+        if p.is_file()
+        and p.name not in current
+        and any(pat.fullmatch(p.name) for pat in patterns)
     )
 
 
@@ -275,6 +292,12 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
         raise ConfigurationError(
             "no target catalogs: pass --target-catalogs or set target_catalogs in the template"
         )
+    for catalog in loaded.target_catalogs:
+        if not CATALOG_NAME_RE.fullmatch(catalog.catalog_name):
+            raise ConfigurationError(
+                f"catalog name {catalog.catalog_name!r} cannot be used in generated file "
+                "names; use only letters, digits, '_' and '-'"
+            )
 
     raw = yaml.safe_load(template_path.read_text(encoding="utf-8")) or {}
     if table_types is not None:
@@ -293,8 +316,10 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
     groups: List[PlannedGroup] = []
     unsized: List[str] = []
     narrowing = {}
+    settings = {}
     for catalog in loaded.target_catalogs:
         narrowing[catalog.catalog_name] = table_narrowing(catalog)
+        settings[catalog.catalog_name] = schema_settings_from(catalog)
         tmpl_catalog = template_catalog(raw, catalog.catalog_name)
         explicit_source = (tmpl_catalog.get("replication_config") or {}).get(
             "source_catalog"
@@ -324,7 +349,12 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
     # Validate every group before writing anything: one bad group writes nothing.
     documents: Dict[str, Tuple[PlannedGroup, str]] = {}
     for group in groups:
-        doc = build_group_document(raw, group, narrowing=narrowing[group.catalog])
+        doc = build_group_document(
+            raw,
+            group,
+            narrowing=narrowing[group.catalog],
+            schema_settings=settings[group.catalog],
+        )
         try:
             validate_group_document(doc, template_path, args.environment, args.env_path)
         except ConfigurationError as e:
@@ -355,7 +385,11 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
         return 0
 
     out = Path(args.output_dir)
-    stale = _stale_group_files(out, list(documents))
+    catalog_names = [c.catalog_name for c in loaded.target_catalogs]
+    stale = _stale_group_files(out, catalog_names, list(documents))
+    stale_job = (
+        args.clean and not args.emit_job_yaml and (out / JOB_FILE_NAME).is_file()
+    )
 
     extra: List[str] = []
     if args.environment:
@@ -366,10 +400,11 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
             f"${{workspace.file_path}}/{_bundle_path(Path(args.env_path).resolve())}",
         ]
 
-    # Stage every file next to the output directory, then move them in. A failure
-    # while writing leaves the previous set untouched.
-    out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".generate-config-", dir=out.parent))
+    # Stage every file inside the output directory (same filesystem, so os.replace
+    # is an atomic rename), then move them in. A failure while staging or moving
+    # leaves the previous set's files in place; stale files are removed last.
+    out.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".generate-config-", dir=out))
     try:
         written: List[str] = []
         for file_name, (_, text) in documents.items():
@@ -391,14 +426,16 @@ def _run(args: argparse.Namespace, connect=_connect_source) -> int:
             )
             written.append(JOB_FILE_NAME)
 
-        out.mkdir(parents=True, exist_ok=True)
-        if args.clean:
-            for name in stale:
-                (out / name).unlink()
         for name in written:
             os.replace(staging / name, out / name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+    if args.clean:
+        for name in stale:
+            (out / name).unlink(missing_ok=True)
+        if stale_job:
+            (out / JOB_FILE_NAME).unlink(missing_ok=True)
 
     if stale and not args.clean:
         _say(

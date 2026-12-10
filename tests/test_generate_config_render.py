@@ -106,12 +106,13 @@ class TestGroupDocument:
             ]
         )
         standard = next(g for g in groups if g.kind == "standard")
-        doc = build_group_document(TEMPLATE, standard)
+        settings = {"s": {"table_types": ["managed", "external"]}}
+        doc = build_group_document(TEMPLATE, standard, schema_settings=settings)
         assert "target_catalogs" in doc and len(doc["target_catalogs"]) == 1
         entry = doc["target_catalogs"][0]
         assert entry["catalog_name"] == "cat"
         assert entry["replication_config"] == {"enabled": True}
-        # schema entry keeps template table_types, drops its own concurrency
+        # schema entry takes the effective schema settings, never its concurrency
         (schema,) = entry["target_schemas"]
         assert schema["schema_name"] == "s"
         assert schema["table_types"] == ["managed", "external"]
@@ -158,7 +159,8 @@ class TestGroupDocument:
 
     def test_unnarrowed_whole_schema_stays_whole(self):
         groups = _groups([_t("s", "a", 1), _t("s", "b", 1)])
-        doc = build_group_document(TEMPLATE, groups[0])
+        settings = {"s": {"table_types": ["managed", "external"]}}
+        doc = build_group_document(TEMPLATE, groups[0], schema_settings=settings)
         (schema,) = doc["target_catalogs"][0]["target_schemas"]
         assert schema == {"schema_name": "s", "table_types": ["managed", "external"]}
 
@@ -342,3 +344,45 @@ class TestJobYamlExtraArgs:
         for task in doc["resources"]["jobs"]["gen_job"]["tasks"]:
             params = task["spark_python_task"]["parameters"]
             assert params[1:] == extra
+
+
+class TestSchemaSettingsFromEffectiveConfig:
+    def test_raw_template_schema_keys_are_not_copied(self):
+        # Without effective settings for the schema (for example when -ts replaced
+        # target_schemas), the template's table_types must not come back.
+        (group,) = _groups([_t("s", "a", 1)])
+        doc = build_group_document(TEMPLATE, group)
+        (schema,) = doc["target_catalogs"][0]["target_schemas"]
+        assert schema == {"schema_name": "s"}
+
+    def test_effective_schema_settings_are_copied_minus_scope_and_derived(self):
+        (group,) = _groups([_t("s", "a", 1)])
+        settings = {
+            "s": {
+                "table_types": ["managed"],
+                "tables": [{"table_name": "a"}],
+                "concurrency": {"max_workers": 99},
+                "retry": {"max_attempts": 9},
+            }
+        }
+        doc = build_group_document(TEMPLATE, group, schema_settings=settings)
+        (schema,) = doc["target_catalogs"][0]["target_schemas"]
+        # tables and exclude_tables are scope keys: the group decides them, so the
+        # single-table group here is a whole-schema entry with no tables key.
+        assert schema == {"schema_name": "s", "table_types": ["managed"]}
+
+
+class TestTemplateCatalogLookup:
+    def test_catalog_names_match_case_insensitively(self):
+        from data_replication.generate_config.render import template_catalog
+
+        template = {
+            "target_catalogs": [
+                {"catalog_name": "CAT", "replication_config": {"enabled": True}}
+            ]
+        }
+        assert template_catalog(template, "cat") == {
+            "catalog_name": "CAT",
+            "replication_config": {"enabled": True},
+        }
+        assert template_catalog(template, "other") == {}

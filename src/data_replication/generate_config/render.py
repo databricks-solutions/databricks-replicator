@@ -45,10 +45,23 @@ _SCHEMA_DERIVED_KEYS = {"schema_name", "concurrency", "retry"}
 
 
 def template_catalog(template: dict, catalog_name: str) -> dict:
+    """The template's entry for a catalog. Names match case-insensitively, as
+    the models lower-case catalog names."""
+    wanted = catalog_name.lower()
     for entry in template.get("target_catalogs") or []:
-        if entry.get("catalog_name") == catalog_name:
+        if str(entry.get("catalog_name", "")).lower() == wanted:
             return entry
     return {}
+
+
+def schema_settings_from(catalog_config: TargetCatalogConfig) -> Dict[str, dict]:
+    """Settings each schema entry has in the effective (loaded) config, as JSON
+    values. Only fields that were set are included, so -ts/-tb replacements
+    carry no template leftovers."""
+    return {
+        s.schema_name: s.model_dump(mode="json", exclude_unset=True)
+        for s in catalog_config.target_schemas or []
+    }
 
 
 @dataclass(frozen=True)
@@ -78,19 +91,11 @@ def table_narrowing(catalog_config: TargetCatalogConfig) -> TableNarrowing:
 
 
 def _schema_entry(
-    scope: SchemaScope, catalog_tmpl: dict, narrowing: TableNarrowing
+    scope: SchemaScope, settings: dict, narrowing: TableNarrowing
 ) -> dict:
-    tmpl_schema = next(
-        (
-            entry
-            for entry in catalog_tmpl.get("target_schemas") or []
-            if entry.get("schema_name") == scope.schema
-        ),
-        {},
-    )
     entry = {
         k: deepcopy(v)
-        for k, v in tmpl_schema.items()
+        for k, v in settings.items()
         if k not in _SCHEMA_SCOPE_KEYS | _SCHEMA_DERIVED_KEYS
     }
     entry["schema_name"] = scope.schema
@@ -107,11 +112,12 @@ def build_group_document(
     template: dict,
     group: PlannedGroup,
     narrowing: TableNarrowing = TableNarrowing(),
+    schema_settings: Optional[Dict[str, dict]] = None,
 ) -> dict:
     """The YAML document for one planned group, derived from the template.
 
-    ``narrowing`` comes from the loaded catalog config (CLI overrides included),
-    not from the raw template, which may lack -ts/-tb/-tfe scope.
+    ``narrowing`` and ``schema_settings`` come from the loaded catalog config (CLI
+    overrides included), not from the raw template, which -ts/-tb/-tfe replace.
     """
     doc = deepcopy(template)
     doc.pop("target_catalogs", None)
@@ -149,7 +155,8 @@ def build_group_document(
     }
 
     entry["target_schemas"] = [
-        _schema_entry(scope, catalog_tmpl, narrowing) for scope in group.schema_scopes
+        _schema_entry(scope, (schema_settings or {}).get(scope.schema, {}), narrowing)
+        for scope in group.schema_scopes
     ]
     doc["target_catalogs"] = [entry]
     return doc

@@ -411,7 +411,7 @@ class TestCleanAndAtomicWrite:
         stale.write_text("old")
         assert _run(workspace, FakeSpark(SCOPE, SIZES)) == 0
         assert stale.read_text() == "old"
-        assert "--clean" not in capsys.readouterr().out
+        assert "--clean" in capsys.readouterr().err
 
     def test_failure_mid_write_leaves_previous_set_intact(self, workspace, monkeypatch):
         out = workspace / "out"
@@ -440,3 +440,137 @@ class TestBundleRootWarning:
     def test_paths_outside_the_bundle_root_are_warned_about(self, workspace, capsys):
         assert _run(workspace, FakeSpark(SCOPE, SIZES), "--emit-job-yaml") == 0
         assert "outside the bundle root" in capsys.readouterr().err
+
+
+def _runtime_selection(catalog, rows):
+    """What the replicator selects at run time from a generated catalog entry:
+    listed tables, or the whole schema minus exclude_tables, then table_types."""
+    (schema,) = catalog["target_schemas"]
+    if "tables" in schema:
+        names = {t["table_name"] for t in schema["tables"]}
+    else:
+        excluded = {t["table_name"] for t in schema.get("exclude_tables", [])}
+        names = {
+            t for s, t, _ in rows if s == schema["schema_name"] and t not in excluded
+        }
+    types = {x.lower() for x in schema.get("table_types") or []}
+    if types:
+        names = {t for s, t, ty in rows if t in names and ty.lower() in types}
+    return names
+
+
+class TestRunTimeSelectionMatchesProfile:
+    def test_ts_alone_does_not_bring_back_template_table_types(self, workspace):
+        # Template narrows the schema to managed; -ts replaces target_schemas, so
+        # profiling sees both tables and the run must select both too.
+        template = {
+            **TEMPLATE,
+            "target_catalogs": [
+                {
+                    "catalog_name": "cat",
+                    "target_schemas": [
+                        {"schema_name": "s", "table_types": ["managed"]}
+                    ],
+                }
+            ],
+        }
+        (workspace / "template.yaml").write_text(
+            yaml.safe_dump(template, sort_keys=False)
+        )
+        rows = [("s", "m", "MANAGED"), ("s", "ext", "EXTERNAL")]
+        spark = FakeSpark(rows, {"cat.s.m": 1 * GB, "cat.s.ext": 1 * GB})
+        assert _run(workspace, spark, "-ts", "s") == 0
+        profiled = {t for _, t, _ in rows}
+        for catalog in _group_docs(workspace).values():
+            assert _runtime_selection(catalog, rows) <= profiled
+        selected = set().union(
+            *(_runtime_selection(c, rows) for c in _group_docs(workspace).values())
+        )
+        assert selected == profiled
+
+    def test_ts_and_tb_with_template_table_types_selects_the_listed_table(
+        self, workspace
+    ):
+        template = {
+            **TEMPLATE,
+            "target_catalogs": [
+                {
+                    "catalog_name": "cat",
+                    "target_schemas": [
+                        {"schema_name": "s", "table_types": ["managed"]}
+                    ],
+                }
+            ],
+        }
+        (workspace / "template.yaml").write_text(
+            yaml.safe_dump(template, sort_keys=False)
+        )
+        rows = [("s", "ext", "EXTERNAL")]
+        spark = FakeSpark(rows, {"cat.s.ext": 1 * GB})
+        assert _run(workspace, spark, "-ts", "s", "-tb", "ext") == 0
+        (catalog,) = _group_docs(workspace).values()
+        assert "table_types" not in catalog["target_schemas"][0]
+        assert _runtime_selection(catalog, rows) == {"ext"}
+
+
+class TestCleanSafety:
+    def test_failed_replace_keeps_stale_files_and_leaves_no_staging(
+        self, workspace, monkeypatch
+    ):
+        out = workspace / "out"
+        out.mkdir()
+        stale = out / "cat__group_09_standard.yaml"
+        stale.write_text("old")
+        calls = {"n": 0}
+        real_replace = gen.os.replace
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("boom")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(gen.os, "replace", flaky)
+        with pytest.raises(OSError):
+            _run(workspace, FakeSpark(SCOPE, SIZES), "--clean")
+        assert stale.read_text() == "old"
+        assert not [p for p in out.iterdir() if p.name.startswith(".generate-config-")]
+
+    def test_clean_removes_groups_with_three_digit_index(self, workspace):
+        out = workspace / "out"
+        out.mkdir()
+        big = out / "cat__group_100_standard.yaml"
+        big.write_text("old")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES), "--clean") == 0
+        assert not big.exists()
+
+    def test_clean_only_touches_catalogs_in_this_plan(self, workspace):
+        out = workspace / "out"
+        out.mkdir()
+        other = out / "other__group_01_standard.yaml"
+        other.write_text("theirs")
+        prefixed = out / "cat2__group_01_standard.yaml"
+        prefixed.write_text("theirs")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES), "--clean") == 0
+        assert other.read_text() == "theirs"
+        assert prefixed.read_text() == "theirs"
+
+    def test_clean_removes_old_job_file_when_not_emitting_one(self, workspace):
+        out = workspace / "out"
+        out.mkdir()
+        job = out / gen.JOB_FILE_NAME
+        job.write_text("old job")
+        assert _run(workspace, FakeSpark(SCOPE, SIZES)) == 0
+        assert job.read_text() == "old job"
+        assert _run(workspace, FakeSpark(SCOPE, SIZES), "--clean") == 0
+        assert not job.exists()
+
+    def test_catalog_name_with_path_separator_is_rejected(self, workspace, capsys):
+        template = {**TEMPLATE, "target_catalogs": [{"catalog_name": "a/b"}]}
+        (workspace / "template.yaml").write_text(
+            yaml.safe_dump(template, sort_keys=False)
+        )
+        code = _run(workspace, FakeSpark(SCOPE, SIZES))
+        assert code == 1
+        assert not (workspace / "out").exists()
+        assert "catalog name" in capsys.readouterr().err
