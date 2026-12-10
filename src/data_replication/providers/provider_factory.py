@@ -251,8 +251,10 @@ class ProviderFactory:
                 workspace_client=self.workspace_client,
                 auth_type=self.config.target_databricks_connect_config.auth_type,
             )
+            # Target Spark session is needed for information_schema reads
+            # (tag policy assignment check).
             self.target_db_ops = DatabricksOperations(
-                spark=None,
+                spark=self.spark,
                 logger=self.logger,
                 workspace_client=self.target_workspace_client,
             )

@@ -142,6 +142,22 @@ class TestInit:
         # main, logging, source, target
         assert dbops_cls.call_count == 4
 
+    def test_metastore_target_ops_gets_target_spark(self, patched, config):
+        # The tag-policy assignment check reads information_schema through the
+        # target ops, so it needs the target Spark session (not None).
+        dbops_cls, _, _ = patched
+        spark = MagicMock(name="target_spark")
+        ProviderFactory(
+            "replication",
+            config(uc_object_types=[UCObjectType.TAG_POLICY]),
+            spark,
+            MagicMock(),
+            MagicMock(),
+            LOGGER,
+        )
+        target_call = dbops_cls.call_args_list[-1]
+        assert target_call.kwargs["spark"] is spark
+
     def test_metastore_types_ignored_for_other_operations(self, patched, config):
         _, _, create_wc = patched
         _factory("reconciliation", config(uc_object_types=[UCObjectType.ALL]))
