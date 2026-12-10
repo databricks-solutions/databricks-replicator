@@ -256,6 +256,7 @@ _RETRY_COMMAND_FLAGS = (
     ("volume_delete_checkpoint", "--volume-delete-checkpoint"),
     ("volume_autoloader_options", "--volume-autoloader-options"),
     ("volume_streaming_timeout_secs", "--volume-streaming-timeout-secs"),
+    ("replication_wait_secs", "--replication-wait-secs"),
     ("environment", "--environment"),
     ("env_path", "--env-path"),
     ("profile", "--profile"),

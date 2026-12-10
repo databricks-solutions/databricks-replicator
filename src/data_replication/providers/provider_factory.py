@@ -554,6 +554,11 @@ class ProviderFactory:
             self.config.audit_config.audit_table,
             self.retry_failed_run_id,
         )
+        if not rows:
+            self.logger.warning(
+                f"Run {self.retry_failed_run_id} has no failed rows in "
+                f"{self.config.audit_config.audit_table}; nothing to retry. Check the run_id."
+            )
         self.retry_plan = build_retry_plan(
             rows,
             source_run_id=self.retry_failed_run_id,
@@ -1378,8 +1383,14 @@ class ProviderFactory:
                     error_message=error_msg,
                 )
                 results.append(result)
-                # Container failure (no schema/object): audited so a retry covers the catalog.
-                self.audit_logger.log_results([result])
+                # Container failure (no schema/object): audited so a retry covers the
+                # catalog. A failed audit write must not abort the other catalogs.
+                try:
+                    self.audit_logger.log_results([result])
+                except Exception as audit_error:
+                    self.logger.warning(
+                        f"Failed to audit failure for catalog {catalog.catalog_name}: {audit_error}"
+                    )
 
         return results
 

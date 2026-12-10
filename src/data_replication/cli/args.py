@@ -172,7 +172,7 @@ def validate_args(args) -> None:
     retry_run_id = getattr(args, "retry_failed_only", None)
     if retry_run_id is not None and not RUN_ID_PATTERN.fullmatch(retry_run_id):
         raise ValueError(
-            "--retry-failed-only must be a run_id made of letters, digits, '-' or '_', "
+            "--retry-failed-only must be a run_id made of letters, digits, '-', '_', '.' or ':', "
             f"got: {retry_run_id!r}"
         )
     if getattr(args, "include_permanent", False) and retry_run_id is None:

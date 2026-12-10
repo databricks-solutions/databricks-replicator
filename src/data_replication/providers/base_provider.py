@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from databricks.connect import DatabricksSession
 from databricks.sdk import WorkspaceClient
@@ -139,13 +139,51 @@ class BaseProvider(ABC):
         Default implementation does nothing.
         """
 
-    def _audit_catalog(self) -> str:
-        """Catalog name this provider writes into audit rows.
+    def _retry_catalog_names(self) -> List[str]:
+        """Catalog names this provider's audit rows may carry.
 
-        Backup writes source catalog names (set by setup_operation_catalogs);
-        replication and reconciliation write the target catalog name.
+        Replication, reconciliation and container failures write the target name
+        (catalog_config.catalog_name). Backup writes the source name that
+        setup_operation_catalogs returns (self.catalog_name), which differs when
+        source_catalog is renamed. Retry lookups match either name.
         """
-        return self.catalog_name or self.catalog_config.catalog_name
+        names = [self.catalog_config.catalog_name]
+        if self.catalog_name and self.catalog_name not in names:
+            names.append(self.catalog_name)
+        return names
+
+    def _retry_in_scope(self, check: Callable[[str], bool]) -> bool:
+        """True when no retry is active, or ``check`` holds for an audited catalog name."""
+        if self.retry_plan is None:
+            return True
+        return any(check(name) for name in self._retry_catalog_names())
+
+    def _retry_includes_catalog(self) -> bool:
+        return self._retry_in_scope(lambda c: self.retry_plan.includes_catalog(c))
+
+    def _retry_includes_schema(self, schema_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.includes_schema(c, schema_name)
+        )
+
+    def _retry_schema_has_scope(self, schema_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.schema_has_scope(c, schema_name)
+        )
+
+    def _retry_includes_object(self, schema_name: str, object_name: str) -> bool:
+        return self._retry_in_scope(
+            lambda c: self.retry_plan.includes_object(c, schema_name, object_name)
+        )
+
+    def _audit_results(self, results: List[RunResult]) -> None:
+        """Write container-failure rows. Never raises: a failed audit write must not abort the run."""
+        try:
+            self.audit_logger.log_results(results)
+        except Exception as audit_error:
+            self.logger.warning(
+                f"Failed to audit failure for {results[0].catalog_name}: {audit_error}"
+            )
 
     def _handle_exception(
         self,
@@ -197,7 +235,7 @@ class BaseProvider(ABC):
         )
         # These failures are not audited anywhere else, so record them here.
         if self.audit_logger is not None:
-            self.audit_logger.log_results(results)
+            self._audit_results(results)
         return results
 
     @abstractmethod
@@ -289,10 +327,7 @@ class BaseProvider(ABC):
             )
 
             # Retry runs process catalog-level UC objects only if they failed.
-            catalog_in_scope = (
-                self.retry_plan is None
-                or self.retry_plan.includes_catalog(self._audit_catalog())
-            )
+            catalog_in_scope = self._retry_includes_catalog()
 
             # Replicate catalog if configured
             if (
@@ -461,12 +496,7 @@ class BaseProvider(ABC):
                 uc_object_types_schema_processed = (
                     uc_object_types_catalog_processed.copy()
                 )
-                schema_in_scope = (
-                    self.retry_plan is None
-                    or self.retry_plan.includes_schema(
-                        self._audit_catalog(), schema_config.schema_name
-                    )
-                )
+                schema_in_scope = self._retry_includes_schema(schema_config.schema_name)
 
                 # Replicate schema if configured
                 if (
@@ -677,9 +707,7 @@ class BaseProvider(ABC):
         self.logger.debug(f"Processing with config: {self.catalog_config}")
         schema_table_list = []
         schema_volume_list = []
-        if self.retry_plan is not None and not self.retry_plan.schema_has_scope(
-            self._audit_catalog(), schema_config.schema_name
-        ):
+        if not self._retry_schema_has_scope(schema_config.schema_name):
             # Retry: nothing under this schema needs work. Listing it could fail
             # again (e.g. on a permanently missing table) for no benefit.
             self.logger.info(
@@ -729,19 +757,18 @@ class BaseProvider(ABC):
                 volume_configs = self._get_volumes(schema_config, schema_config.volumes)
 
             if self.retry_plan is not None:
-                audit_catalog = self._audit_catalog()
                 table_configs = [
                     t
                     for t in table_configs
-                    if self.retry_plan.includes_object(
-                        audit_catalog, schema_config.schema_name, t.table_name
+                    if self._retry_includes_object(
+                        schema_config.schema_name, t.table_name
                     )
                 ]
                 volume_configs = [
                     v
                     for v in volume_configs
-                    if self.retry_plan.includes_object(
-                        audit_catalog, schema_config.schema_name, v.volume_name
+                    if self._retry_includes_object(
+                        schema_config.schema_name, v.volume_name
                     )
                 ]
 

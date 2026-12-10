@@ -374,3 +374,81 @@ def test_schema_has_scope_only_when_something_in_it_is_retried():
         ]
     )
     assert not permanent_only.schema_has_scope("tgt", "s")
+
+
+# ---------- container rescue and type-level metastore failures ----------
+
+
+class TestSchemaRescueByCatalog:
+    def test_schema_not_found_is_rescued_when_its_catalog_is_retried(self):
+        plan = _plan(
+            [
+                _row(
+                    operation_type="uc_replication",
+                    schema_name="",
+                    object_name="",
+                    object_type="catalog",
+                    error_code=THROTTLED,
+                ),
+                _row(
+                    operation_type="uc_replication",
+                    object_name="",
+                    object_type="schema",
+                    error_code=CATALOG_NOT_FOUND,
+                ),
+                _row(object_name="t", error_code=SCHEMA_NOT_FOUND),
+            ]
+        )
+        assert ("catalog", "tgt", "", "") in plan.active
+        assert ("schema", "tgt", "s", "") in plan.active
+        assert ("object", "tgt", "s", "t") in plan.active
+        assert plan.skipped_results == []
+
+    def test_schema_not_found_without_retried_catalog_stays_skipped(self):
+        plan = _plan(
+            [
+                _row(
+                    operation_type="uc_replication",
+                    object_name="",
+                    object_type="schema",
+                    error_code=CATALOG_NOT_FOUND,
+                )
+            ]
+        )
+        assert plan.active == set()
+        assert [r.status for r in plan.skipped_results] == ["skipped_permanent"]
+
+
+class TestMetastoreTypeLevelFailure:
+    def test_type_level_failure_covers_every_name_of_the_type(self):
+        plan = _plan(
+            [
+                _row(
+                    operation_type="uc_replication",
+                    catalog_name=None,
+                    schema_name=None,
+                    object_name=None,
+                    object_type="external_location",
+                    error_code=THROTTLED,
+                )
+            ]
+        )
+        assert plan.includes_metastore("external_location", "loc1")
+        assert plan.includes_metastore("external_location", "loc2")
+        assert not plan.includes_metastore("storage_credential", "loc1")
+
+    def test_run_wide_failure_keeps_every_metastore_type_in_scope(self):
+        plan = _plan(
+            [
+                _row(
+                    operation_type="replication",
+                    catalog_name=None,
+                    schema_name=None,
+                    object_name=None,
+                    object_type=None,
+                    error_code=THROTTLED,
+                )
+            ]
+        )
+        assert plan.has_metastore_type("storage_credential")
+        assert plan.includes_metastore("storage_credential", "cred1")

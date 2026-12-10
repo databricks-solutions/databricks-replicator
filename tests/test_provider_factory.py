@@ -914,3 +914,67 @@ class TestRetryAuditAndMetastore:
 
         names = [c[0][0] for c in f.source_db_ops.get_storage_credential.call_args_list]
         assert names == ["cred1"]
+
+
+class TestRetryAuditWriteFailureAndScope:
+    def _factory(self, patched, config, rows, **cfg):
+        logging_spark = MagicMock()
+        logging_spark.sql.return_value.collect.return_value = [
+            MagicMock(asDict=MagicMock(return_value=r)) for r in rows
+        ]
+        return ProviderFactory(
+            "replication",
+            config(**cfg),
+            MagicMock(),
+            logging_spark,
+            MagicMock(),
+            LOGGER,
+            "run-2",
+            retry_failed_run_id="run-1",
+        )
+
+    def test_audit_write_failure_in_catalog_failure_does_not_abort_run(
+        self, patched, config
+    ):
+        f = ProviderFactory(
+            "replication", config(), MagicMock(), MagicMock(), MagicMock(), LOGGER, "r"
+        )
+        f.create_provider = MagicMock(side_effect=RuntimeError("boom"))
+        f.audit_logger.log_results.side_effect = RuntimeError("audit down")
+        results = f._run_catalog_operations(
+            [MagicMock(catalog_name="c1"), MagicMock(catalog_name="c2")]
+        )
+        assert [(r.catalog_name, r.status) for r in results] == [
+            ("c1", "failed"),
+            ("c2", "failed"),
+        ]
+
+    def test_run_wide_failure_keeps_metastore_types_on_retry(self, patched, config):
+        from data_replication.config.models import UCObjectType as U
+
+        f = self._factory(
+            patched,
+            config,
+            [
+                _audit_row(
+                    operation_type="replication",
+                    catalog_name=None,
+                    schema_name=None,
+                    object_name=None,
+                    object_type=None,
+                    error_code="THROTTLED",
+                )
+            ],
+            uc_object_types=[U.STORAGE_CREDENTIAL],
+        )
+        f._prepare_retry_plan()
+        assert f._skip_metastore_types_on_retry() is False
+        assert U.STORAGE_CREDENTIAL in f.config.uc_object_types
+        assert f._retry_skips_metastore("storage_credential", "cred1") is False
+
+    def test_empty_retry_source_logs_warning(self, patched, config):
+        f = self._factory(patched, config, [])
+        f.logger = MagicMock()
+        f._prepare_retry_plan()
+        f.logger.warning.assert_called_once()
+        assert "run-1" in f.logger.warning.call_args[0][0]

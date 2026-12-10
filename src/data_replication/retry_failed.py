@@ -147,11 +147,29 @@ class RetryPlan:
             key[0] == "object" and key[1] == c and key[2] == s for key in self.active
         )
 
+    def run_wide(self) -> bool:
+        """True when an operation abort (not tied to a catalog) is being retried."""
+        return ("catalog_all", "", "", "") in self.active
+
     def has_metastore_type(self, object_type: str) -> bool:
-        return any(key[0] == object_type for key in self.active)
+        return self.run_wide() or any(key[0] == object_type for key in self.active)
 
     def includes_metastore(self, object_type: str, name: str) -> bool:
-        return (object_type, "", "", name.lower()) in self.active
+        # An empty name (type-level failure, or a run-wide abort) covers every name.
+        return (
+            self.run_wide()
+            or (object_type, "", "", "") in self.active
+            or (object_type, "", "", name.lower()) in self.active
+        )
+
+
+def _catalog_active(active: Set[Key], catalog: str) -> bool:
+    """True when a catalog (or the whole run) is being retried."""
+    return (
+        ("catalog", catalog, "", "") in active
+        or ("catalog_all", catalog, "", "") in active
+        or ("catalog_all", "", "", "") in active
+    )
 
 
 def _parent_active(active: Set[Key], catalog: str, schema: str) -> bool:
@@ -159,9 +177,7 @@ def _parent_active(active: Set[Key], catalog: str, schema: str) -> bool:
     return (
         ("schema", catalog, schema, "") in active
         or ("schema_all", catalog, schema, "") in active
-        or ("catalog", catalog, "", "") in active
-        or ("catalog_all", catalog, "", "") in active
-        or ("catalog_all", "", "", "") in active
+        or _catalog_active(active, catalog)
     )
 
 
@@ -176,9 +192,11 @@ def build_retry_plan(
 
     An object is skipped as permanent only when every failure recorded for it
     is permanent. Two exceptions keep it retryable:
-    - a not-found error on an object whose parent schema or catalog is being
-      retried (the retry recreates the parent first);
+    - a not-found error on a schema or object whose parent catalog or schema is
+      being retried (the retry recreates the parent first);
     - a target-side not-found (classified UNKNOWN, see error_classification).
+    Containers are decided top-down (catalogs, schemas, objects) so each rescue
+    sees its parent's final state.
     """
     ops = set(operation_types)
     codes_by_key: Dict[Key, Set[str]] = {}
@@ -193,11 +211,21 @@ def build_retry_plan(
     def permanent(key: Key) -> bool:
         return all(is_permanent_error_code(c) for c in codes_by_key[key])
 
-    # Containers first: an object's retry depends on whether its parent retries.
     active: Set[Key] = set()
     for key in codes_by_key:
-        if key[0] in _CONTAINER_FAMILIES and (not permanent(key) or include_permanent):
+        if key[0] in ("catalog", "catalog_all") and (
+            not permanent(key) or include_permanent
+        ):
             active.add(key)
+    for key in codes_by_key:
+        if key[0] not in ("schema", "schema_all"):
+            continue
+        codes = codes_by_key[key]
+        if permanent(key) and not include_permanent:
+            rescued = codes <= _NOT_FOUND_CODES and _catalog_active(active, key[1])
+            if not rescued:
+                continue
+        active.add(key)
     for key in codes_by_key:
         if key[0] in _CONTAINER_FAMILIES or key[0] in METASTORE_TYPES:
             continue

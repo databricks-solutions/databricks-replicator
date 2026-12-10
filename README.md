@@ -213,6 +213,7 @@ Retry semantics:
 - Per-object retry granularity: a retried object is reprocessed as a whole (all its steps), not per step.
 - `--include-permanent` requires `--retry-failed-only`. The retry run gets a new run_id unless `--run-id` is given. Run ids for `--retry-failed-only` may contain letters, digits, `_`, `-`, `.` and `:`.
 - The retry command printed at the end of a run repeats the run's scope overrides (`-tc`, `-ts`, `-tb`, `-tv`, `-tfe`, `-uc`, `-tt`, `-vt`, ...), environment and profile.
+
 The solution can be flexibly configured to replicate all or selected objects and data. Some objects such as storage credentials might be created centrally with Terraform instead
 ```bash
 # Replicate Storage credentials, External locations and Tag policies

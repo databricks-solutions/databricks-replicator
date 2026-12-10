@@ -230,3 +230,13 @@ class TestRunIdPattern:
         )
         with pytest.raises(ValueError, match="--retry-failed-only"):
             cli_args.validate_args(ns)
+
+
+class TestRunIdErrorMessage:
+    def test_error_lists_dot_and_colon(self):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", "a b"]
+        )
+        with pytest.raises(ValueError) as exc:
+            cli_args.validate_args(ns)
+        assert "'.'" in str(exc.value) and "':'" in str(exc.value)

@@ -490,3 +490,13 @@ def test_build_retry_command_carries_every_scope_override():
         "--env-path": "e.yaml",
         "--profile": "P",
     }
+
+
+def test_build_retry_command_carries_replication_wait_secs():
+    import shlex
+
+    args = _args(replication_wait_secs=120)
+    args.operation = "replication"
+    tokens = shlex.split(m.build_retry_command(args, "c.yaml", "run-9"))
+    i = tokens.index("--replication-wait-secs")
+    assert tokens[i + 1] == "120"
