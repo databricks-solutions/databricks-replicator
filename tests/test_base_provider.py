@@ -1418,3 +1418,51 @@ class TestUcReplicateSchema:
         assert r.status == "failed"
         assert "quota" in r.error_message
         assert r.details == {"source_schema": "src.s", "target_schema": "c.s"}
+
+
+class TestRetryPlanScope:
+    def test_only_failed_tables_are_processed(self):
+        from data_replication.retry_failed import build_retry_plan
+
+        p = _provider(uc_object_types=[UCObjectType.TABLE])
+        p.db_ops.get_tables_in_schema.return_value = ["t1", "t2"]
+        p.retry_plan = build_retry_plan(
+            [
+                {
+                    "operation_type": "replication",
+                    "catalog_name": "c",
+                    "schema_name": "s1",
+                    "object_name": "t2",
+                    "object_type": "table",
+                    "error_message": "[THROTTLED]",
+                    "error_code": "THROTTLED",
+                }
+            ],
+            source_run_id="run-1",
+            operation_types={"replication", "uc_replication"},
+            include_permanent=False,
+        )
+        from copy import deepcopy
+
+        from data_replication.utils import merge_models_recursive
+
+        schema = merge_models_recursive(
+            deepcopy(p.catalog_config), SchemaConfig(schema_name="s1")
+        )
+
+        _, tables, _ = p.process_schema(schema)
+
+        assert [t["table_config"].table_name for t in tables] == ["t2"]
+
+    def test_no_plan_processes_everything(self):
+        p = _provider(uc_object_types=[UCObjectType.TABLE])
+        p.db_ops.get_tables_in_schema.return_value = ["t1", "t2"]
+        from copy import deepcopy
+
+        from data_replication.utils import merge_models_recursive
+
+        schema = merge_models_recursive(
+            deepcopy(p.catalog_config), SchemaConfig(schema_name="s1")
+        )
+        _, tables, _ = p.process_schema(schema)
+        assert len(tables) == 2

@@ -34,8 +34,15 @@ from ..constants import (
     DICT_FOR_UPDATE_EXTERNAL_LOCATION,
     DICT_FOR_UPDATE_STORAGE_CREDENTIAL,
     DICT_FOR_UPDATE_TAG_POLICY,
+    SKIPPED_PERMANENT_STATUS,
 )
 from ..databricks_operations import DatabricksOperations
+from ..retry_failed import (
+    REPLICATION_OPERATION_TYPES,
+    RetryPlan,
+    build_retry_plan,
+    load_failed_audit_rows,
+)
 from ..utils import (
     create_workspace_client,
     map_cloud_url,
@@ -57,6 +64,13 @@ class ProviderFactory:
     # Valid operation types
     VALID_OPERATIONS = {"backup", "replication", "reconciliation"}
 
+    # Audit operation_type values produced by each operation (for --retry-failed-only).
+    RETRY_OPERATION_TYPES = {
+        "backup": {"backup"},
+        "replication": REPLICATION_OPERATION_TYPES,
+        "reconciliation": {"reconciliation"},
+    }
+
     def __init__(
         self,
         operation_type: str,
@@ -66,6 +80,8 @@ class ProviderFactory:
         workspace_client: WorkspaceClient,
         logger: DataReplicationLogger,
         run_id: Optional[str] = None,
+        retry_failed_run_id: Optional[str] = None,
+        include_permanent: bool = False,
     ):
         """
         Initialize the provider factory.
@@ -77,6 +93,8 @@ class ProviderFactory:
             logging_spark: Spark session for logging
             logger: Logger instance
             run_id: Optional run identifier
+            retry_failed_run_id: Run whose failed objects this run retries
+            include_permanent: Also retry permanent failures on retry
         """
         if operation_type not in self.VALID_OPERATIONS:
             raise ValueError(
@@ -95,6 +113,9 @@ class ProviderFactory:
         self.db_ops_logging = DatabricksOperations(logging_spark, logger)
         self.completed_run_results: List[RunResult] = []
         self.target_db_ops = None
+        self.retry_failed_run_id = retry_failed_run_id
+        self.include_permanent = include_permanent
+        self.retry_plan: Optional[RetryPlan] = None
 
         # Initialize AuditLogger if audit table is configured
         self.audit_logger: Optional[AuditLogger] = None
@@ -236,6 +257,7 @@ class ProviderFactory:
             self.audit_logger,
             self.completed_run_results,
             self.config.principal_mapping,
+            retry_plan=self.retry_plan,
         )
 
     def create_summary(
@@ -263,7 +285,9 @@ class ProviderFactory:
         )
         failed_operations = sum(1 for r in results if results and r.status == "failed")
         skipped_operations = sum(
-            1 for r in results if results and r.status == "skipped"
+            1
+            for r in results
+            if results and r.status in ("skipped", SKIPPED_PERMANENT_STATUS)
         )
         total_operations = len(results) if results else 0
 
@@ -393,10 +417,14 @@ class ProviderFactory:
         )
 
         try:
+            if self.retry_failed_run_id:
+                self._prepare_retry_plan()
+
             # Check if storage credential replication is needed (only for replication operations)
             # Only check system-level uc_object_types
             if (
                 self._operation_type == "replication"
+                and self._retry_includes_metastore("storage_credential")
                 and self.config.uc_object_types
                 and (
                     UCObjectType.STORAGE_CREDENTIAL in self.config.uc_object_types
@@ -422,6 +450,7 @@ class ProviderFactory:
             # Only check system-level uc_object_types
             if (
                 self._operation_type == "replication"
+                and self._retry_includes_metastore("external_location")
                 and self.config.uc_object_types
                 and (
                     UCObjectType.EXTERNAL_LOCATION in self.config.uc_object_types
@@ -447,6 +476,7 @@ class ProviderFactory:
             # Only check system-level uc_object_types
             if (
                 self._operation_type == "replication"
+                and self._retry_includes_metastore("tag_policy")
                 and self.config.uc_object_types
                 and (
                     UCObjectType.TAG_POLICY in self.config.uc_object_types
@@ -504,6 +534,34 @@ class ProviderFactory:
             self.log_run_summary(summary, operation_name)
 
             return summary
+
+    def _prepare_retry_plan(self) -> None:
+        """Load the failed objects of the retry source run and record permanent skips."""
+        rows = load_failed_audit_rows(
+            self.logging_spark,
+            self.config.audit_config.audit_table,
+            self.retry_failed_run_id,
+        )
+        self.retry_plan = build_retry_plan(
+            rows,
+            source_run_id=self.retry_failed_run_id,
+            operation_types=self.RETRY_OPERATION_TYPES[self._operation_type],
+            include_permanent=self.include_permanent,
+        )
+        self.logger.info(
+            f"Retrying failed objects of run {self.retry_failed_run_id}: "
+            f"{len(self.retry_plan.active)} to process, "
+            f"{len(self.retry_plan.skipped_results)} permanent failures skipped"
+        )
+        if self.retry_plan.skipped_results:
+            self.completed_run_results.extend(self.retry_plan.skipped_results)
+            self.audit_logger.log_results(self.retry_plan.skipped_results)
+
+    def _retry_includes_metastore(self, object_type: str) -> bool:
+        """Whether a metastore-level step runs (always, unless retrying)."""
+        return self.retry_plan is None or self.retry_plan.has_metastore_type(
+            object_type
+        )
 
     def _replicate_storage_credentials(self) -> List[RunResult]:
         """

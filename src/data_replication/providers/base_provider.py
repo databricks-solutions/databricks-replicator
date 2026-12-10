@@ -60,10 +60,14 @@ from ..exceptions import (
     ReplicationError,
     SparkSessionError,
 )
+from ..retry_failed import RetryPlan
 
 
 class BaseProvider(ABC):
     """Base provider class with shared functionality for data replication operations."""
+
+    # Class-level default so providers built without __init__ (tests) work.
+    retry_plan: Optional[RetryPlan] = None
 
     def __init__(
         self,
@@ -79,6 +83,7 @@ class BaseProvider(ABC):
         audit_logger: Optional[AuditLogger] = None,
         completed_run_results: Optional[List[RunResult]] = None,
         principal_mapping: Optional[dict] = None,
+        retry_plan: Optional[RetryPlan] = None,
     ):
         """
         Initialize the base provider.
@@ -104,6 +109,8 @@ class BaseProvider(ABC):
         self.timeout_seconds = self.catalog_config.concurrency.timeout_seconds
         self.cloud_url_mapping = cloud_url_mapping
         self.principal_mapping = principal_mapping
+        # --retry-failed-only: limit processing to the failed objects of a run.
+        self.retry_plan = retry_plan
         self.audit_logger = audit_logger
         self.catalog_name: Optional[str] = None
         self.source_spark = None
@@ -269,10 +276,20 @@ class BaseProvider(ABC):
                 },
             )
 
+            # Retry runs process catalog-level UC objects only if they failed.
+            catalog_in_scope = (
+                self.retry_plan is None
+                or self.retry_plan.includes_catalog(self.catalog_config.catalog_name)
+            )
+
             # Replicate catalog if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog()
                 results.extend(run_result)
@@ -287,9 +304,13 @@ class BaseProvider(ABC):
                     return results
 
             # Replicate catalog tags if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG_TAG in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG_TAG in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog_tags()
                 results.extend(run_result)
@@ -304,9 +325,13 @@ class BaseProvider(ABC):
                     return results
 
             # Replicate catalog grants if configured
-            if self.catalog_config.uc_object_types and (
-                UCObjectType.CATALOG_GRANT in self.catalog_config.uc_object_types
-                or UCObjectType.ALL in self.catalog_config.uc_object_types
+            if (
+                catalog_in_scope
+                and self.catalog_config.uc_object_types
+                and (
+                    UCObjectType.CATALOG_GRANT in self.catalog_config.uc_object_types
+                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                )
             ):
                 run_result = self._uc_replicate_catalog_grants()
                 results.extend(run_result)
@@ -424,11 +449,21 @@ class BaseProvider(ABC):
                 uc_object_types_schema_processed = (
                     uc_object_types_catalog_processed.copy()
                 )
+                schema_in_scope = (
+                    self.retry_plan is None
+                    or self.retry_plan.includes_schema(
+                        self.catalog_config.catalog_name, schema_config.schema_name
+                    )
+                )
 
                 # Replicate schema if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema(schema_config)
                     results.extend(run_result)
@@ -443,9 +478,13 @@ class BaseProvider(ABC):
                         continue
 
                 # Replicate schema tags if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA_TAG in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA_TAG in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema_tags(schema_config)
                     results.extend(run_result)
@@ -460,9 +499,13 @@ class BaseProvider(ABC):
                         continue
 
                 # Replicate schema grants if configured
-                if self.catalog_config.uc_object_types and (
-                    UCObjectType.SCHEMA_GRANT in self.catalog_config.uc_object_types
-                    or UCObjectType.ALL in self.catalog_config.uc_object_types
+                if (
+                    schema_in_scope
+                    and self.catalog_config.uc_object_types
+                    and (
+                        UCObjectType.SCHEMA_GRANT in self.catalog_config.uc_object_types
+                        or UCObjectType.ALL in self.catalog_config.uc_object_types
+                    )
                 ):
                     run_result = self._uc_replicate_schema_grants(schema_config)
                     results.extend(run_result)
@@ -663,6 +706,22 @@ class BaseProvider(ABC):
                 )
             ) or self.catalog_config.volume_types:
                 volume_configs = self._get_volumes(schema_config, schema_config.volumes)
+
+            if self.retry_plan is not None:
+                table_configs = [
+                    t
+                    for t in table_configs
+                    if self.retry_plan.includes_object(
+                        catalog_name, schema_config.schema_name, t.table_name
+                    )
+                ]
+                volume_configs = [
+                    v
+                    for v in volume_configs
+                    if self.retry_plan.includes_object(
+                        catalog_name, schema_config.schema_name, v.volume_name
+                    )
+                ]
 
             total_objects = len(table_configs) + len(volume_configs)
             if total_objects == 0:

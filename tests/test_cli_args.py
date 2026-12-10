@@ -187,3 +187,29 @@ class TestArgumentParser:
         parser = cli_args.setup_argument_parser()
         with pytest.raises(SystemExit):
             parser.parse_args(["cfg.yaml", "--volume-delete-and-reload", "maybe"])
+
+
+class TestRetryFailedOnly:
+    def _ns(self, *extra):
+        parser = cli_args.setup_argument_parser()
+        return parser.parse_args(["cfg.yaml", *extra])
+
+    def test_defaults_off(self):
+        ns = self._ns()
+        assert ns.retry_failed_only is None
+        assert ns.include_permanent is False
+
+    def test_parses_run_id_and_include_permanent(self):
+        ns = self._ns("--retry-failed-only", "run-abc_1", "--include-permanent")
+        assert ns.retry_failed_only == "run-abc_1"
+        assert ns.include_permanent is True
+        cli_args.validate_args(ns)  # valid combination
+
+    def test_include_permanent_requires_retry_failed_only(self):
+        with pytest.raises(ValueError, match="--include-permanent"):
+            cli_args.validate_args(self._ns("--include-permanent"))
+
+    @pytest.mark.parametrize("bad", ["x' OR 1=1", "run 1", "a;b"])
+    def test_run_id_must_be_plain_identifier(self, bad):
+        with pytest.raises(ValueError, match="--retry-failed-only"):
+            cli_args.validate_args(self._ns("--retry-failed-only", bad))
