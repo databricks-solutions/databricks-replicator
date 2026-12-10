@@ -199,6 +199,9 @@ The solution can be flexibly configured to replicate all or selected objects and
 # Replicate Storage credentials, External locations and Tag policies
 # Cloud identities setup (AWS role, Azure Managed Identity, or GCP Databricks-managed service account) with required access to cloud storage
 # Configure uc_metadata_defaults.yaml
+# Note: storage credentials, external locations and tag policies are metastore-wide. Their steps are
+# not limited by -tc / -ts / -tb, and tag_policy_config.tag_policies is the only scope filter for tag policies.
+# Tag policies are shared across the metastore, so keep overwrite_tag_policies false unless you mean to replace allowed values.
 data-replicator configs/cross_metastore/uc_metadata_defaults.yaml --uc-object-types storage_credential,external_location,tag_policy
 
 # Replicate catalogs and schemas

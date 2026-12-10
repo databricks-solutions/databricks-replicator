@@ -60,11 +60,23 @@ external_location_config:
     - external_location_2
 
 # Optional: Tag policy configuration
+# Tag policies are metastore-wide: this step is not limited by -tc / -ts / -tb. When tag_policies is set,
+# only those keys are read and written on target; when it is omitted, every tag policy on source is replicated.
 tag_policy_config:
   # Optional: tag policy keys to replicate. if not provided, all tag policies on source will be replicated.
   tag_policies:
     - cost_center
     - environment
+  # Optional: whether to overwrite existing tag policies on target. default is false.
+  # false (add-only): missing tag policies are created. On existing ones, source allowed values missing on
+  #   target are added and target values are never removed. The description is set only when the target's is empty.
+  # true (overwrite): the description is replaced with the source's, and target-only allowed values are removed,
+  #   except values currently assigned to a catalog, schema, table, volume or column on target, which are kept.
+  #   Assignments are read from system.information_schema, so they are only seen for objects the replicator's
+  #   identity can see (run as a metastore admin for complete coverage). If assignments cannot be read, no value is
+  #   removed and a warning is logged and recorded in the run result. ABAC policies that match on a value are not checked.
+  # Before/after values for every policy are recorded in the run result details.
+  overwrite_tag_policies: false
 
 # Mandatory: Only one of uc_object_types, table_types, volume_types must be provided
 # when uc_object_types is provided, uc metadata will be replicated.
