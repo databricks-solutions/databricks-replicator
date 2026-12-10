@@ -62,6 +62,11 @@ from ..exceptions import (
     ReplicationError,
     SparkSessionError,
 )
+from ..scope import (
+    adjust_table_types,
+    build_schema_table_filter_expression,
+    table_type_filter_expression,
+)
 from ..size_probe import classify_size, probe_table_sizes
 from ..table_scheduler import Task, iter_completed, order_largest_first
 
@@ -1131,109 +1136,19 @@ class BaseProvider(ABC):
 
     def _adjust_table_types(self, table_types: List[TableType]) -> List[TableType]:
         """Adjust table types for replication/reconciliation operations."""
-        adjusted_table_types = table_types.copy()
-        # Add MANAGED table type when EXTERNAL is specified for replication/reconciliation as external tables are shown as MANAGED in shared catalogs
-        if (
-            adjusted_table_types
-            and self.get_operation_name() in ("replication", "reconciliation")
-            and TableType.EXTERNAL in adjusted_table_types
-            and TableType.MANAGED not in adjusted_table_types
-        ):
-            adjusted_table_types.append(TableType.MANAGED)
-
-        return adjusted_table_types
+        return adjust_table_types(table_types, self.get_operation_name())
 
     def _table_type_filter_expression(
         self, table_types: List[TableType]
     ) -> Optional[str]:
         """Construct table type filter expression from table types."""
-        if table_types and len(table_types) > 0:
-            table_types = self._adjust_table_types(table_types)
-            table_type_filters = [
-                f"table_type = '{table_type.value.upper()}'"
-                for table_type in table_types
-            ]
-            table_type_filter_expr = " or ".join(table_type_filters)
-            return table_type_filter_expr
-        return None
+        return table_type_filter_expression(table_types, self.get_operation_name())
 
     def _build_schema_table_filter_expression(self) -> Optional[str]:
         """construct schema_table_filter_expression from target_schemas if provided"""
-        if self.catalog_config.target_schemas:
-            schema_table_filters = []
-            for schema in self.catalog_config.target_schemas:
-                schema_name = schema.schema_name
-                schema = recursive_substitute(schema, schema_name, "{{schema_name}}")
-                if schema.tables:
-                    table_names = [
-                        f"table_name = '{table.table_name}'" for table in schema.tables
-                    ]
-                    table_filter_expr = " or ".join(table_names)
-                    schema_table_filter = (
-                        f"(table_schema = '{schema_name}' and ({table_filter_expr}))"
-                    )
-                elif schema.exclude_tables:
-                    table_names = [
-                        f"table_name != '{table.table_name}'"
-                        for table in schema.exclude_tables
-                    ]
-                    table_filter_expr = " and ".join(table_names)
-                    schema_table_filter = (
-                        f"(table_schema = '{schema_name}' and ({table_filter_expr}))"
-                    )
-                elif schema.table_filter_expression:
-                    schema_table_filter = f"(table_schema = '{schema_name}' and ({schema.table_filter_expression}))"
-                else:
-                    schema_table_filter = f"(table_schema = '{schema_name}')"
-
-                table_type_filter_expr = None
-                table_types = []
-
-                if schema.table_types and len(schema.table_types) > 0:
-                    table_types = schema.table_types
-                elif (
-                    self.catalog_config.table_types
-                    and len(self.catalog_config.table_types) > 0
-                ):
-                    table_types = self.catalog_config.table_types
-                # Add MANAGED table type when EXTERNAL is specified for replication/reconciliation as external tables are shown as MANAGED in shared catalogs
-                table_type_filter_expr = self._table_type_filter_expression(table_types)
-                if table_type_filter_expr:
-                    schema_table_filter = (
-                        f"({schema_table_filter} and ({table_type_filter_expr}))"
-                    )
-                schema_table_filters.append(schema_table_filter)
-            schema_table_filter_expression = " or ".join(schema_table_filters)
-            return schema_table_filter_expression
-
-        if self.catalog_config.exclude_schemas:
-            schema_names = [
-                f"table_schema != '{schema.schema_name}'"
-                for schema in self.catalog_config.exclude_schemas
-            ]
-            schema_table_filter_expression = " and ".join(schema_names)
-            return schema_table_filter_expression
-
-        # Nothing configured (e.g. reconciliation sampling alone): no filter.
-        schema_table_filter_expression = None
-        if self.catalog_config.schema_table_filter_expression:
-            # add table type filters to schema_table_filter_expression
-            table_types = []
-            table_type_filter_expr = None
-            if (
-                self.catalog_config.table_types
-                and len(self.catalog_config.table_types) > 0
-            ):
-                table_types = self.catalog_config.table_types
-
-            # Add MANAGED table type when EXTERNAL is specified for replication/reconciliation as external tables are shown as MANAGED in shared catalogs
-            schema_table_filter_expression = (
-                self.catalog_config.schema_table_filter_expression
-            )
-            table_type_filter_expr = self._table_type_filter_expression(table_types)
-            if table_type_filter_expr:
-                schema_table_filter_expression = f"({self.catalog_config.schema_table_filter_expression} and ({table_type_filter_expr}))"
-        return schema_table_filter_expression
+        return build_schema_table_filter_expression(
+            self.catalog_config, self.get_operation_name()
+        )
 
     def _create_failed_result(
         self,
