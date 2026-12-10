@@ -12,7 +12,8 @@ variables:
     description: Schema of the replication audit table the replication monitoring dashboard reads.
     default: audit
   warehouse_id:
-    description: SQL warehouse the replication monitoring dashboard runs on (the deploying user needs CAN USE).
+    description: SQL warehouse for the replication monitoring dashboard (needs CAN USE). Only used when the dashboard include is enabled.
+    default: ""
   dashboard_parent_path:
     description: Workspace folder the replication monitoring dashboard is created in.
     default: /Workspace/Users/${workspace.current_user.userName}/replication_dashboards
