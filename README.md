@@ -252,6 +252,34 @@ databricks bundle validate
 databricks bundle deploy
 ```
 
+## Run in a notebook
+
+The replicator can run inside a Databricks notebook, from a job, or from any Python program, without the CLI.
+
+- **Notebook:** <a href=./notebooks/run_replicator.py>notebooks/run_replicator.py</a> is a notebook with widgets for `config_path`, `operation`, `target_catalogs`, `target_schemas`, `target_tables`, `uc_object_types`, `table_types`, `concurrency`, `run_id`, `environment` and `profile`. Import this repo as a Git folder or copy it to the workspace, keep `notebooks/` and `src/` side by side, and attach a serverless notebook with environment version 5. On success the notebook exits with a JSON summary (`run_id`, `audit_table`, `exit_code`, `failed_phases`). On failure it raises, so the cell and any job run show as failed.
+- **Job:** <a href=./resources/uc_replication_notebook.job.yml>resources/uc_replication_notebook.job.yml</a> is an optional `notebook_task` variant of the `spark_python_task` job. Job parameters are passed to the notebook as widget values.
+- **Python:**
+```python
+from data_replication import ReplicationRunError, run
+
+try:
+    outcome = run(
+        "/Workspace/Users/<you>/data_replication/configs/cross_metastore/uc_metadata_defaults.yaml",
+        operations=["replication"],
+        uc_object_types=["all"],
+        target_catalogs=["catalog1"],
+    )
+    print(outcome.run_id, outcome.audit_table)
+except ReplicationRunError as err:
+    print(err.run_id, err.audit_table, err.failed_phases)
+```
+
+`run()` takes the same options as the CLI as keyword arguments (`extra_args` passes any other CLI flag through) and never reads or changes `sys.argv`. `main(argv)` and `parse_and_validate_args(argv)` are the lower-level equivalents.
+
+**What counts as a failure.** With `raise_on_failure=True` (the default) `run()` raises `ReplicationRunError` when the run did not complete (configuration, argument or connection error, or an unexpected exception) **or** when any object failed in any operation. Per-object failures are recorded in the audit table. Pass `raise_on_failure=False` to get the `RunOutcome` (`exit_code`, `failed_phases`, `audit_table`, `run_id`) back and decide yourself.
+
+The CLI is unchanged on this point: it still exits 0 when individual objects fail, and exits non-zero only when the run itself did not complete. Check the audit table or run summary for per-object results.
+
 ## How to get help
 
 Databricks support doesn't cover this content. For questions or bugs, please open a GitHub issue and the team will help on a best effort basis.

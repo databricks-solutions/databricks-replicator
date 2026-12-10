@@ -1,0 +1,41 @@
+# Optional notebook variant of uc_replication.job.yml: runs notebooks/run_replicator.py
+# (serverless environment 5) instead of spark_python_task. Job parameters are passed to
+# the notebook as widget values.
+resources:
+  jobs:
+    uc_replication_notebook:
+      name: uc_replication_notebook
+      tasks:
+        - task_key: replication
+          notebook_task:
+            notebook_path: ${workspace.file_path}/notebooks/run_replicator
+            source: WORKSPACE
+          environment_key: Default
+      tags:
+        dev: aaron_pan
+      queue:
+        enabled: true
+      parameters:
+        - name: config_path
+          default: ${workspace.file_path}/configs/cross_metastore/uc_metadata_defaults.yaml
+        - name: operation
+          default: replication
+        - name: uc_object_types
+          default: "all"
+        - name: target_catalogs
+          default: "aaron_replication"
+        - name: target_schemas
+          default: ""
+        - name: target_tables
+          default: ""
+        - name: concurrency
+          default: "5"
+        - name: run_id
+          default: "{{job.run_id}}_{{job.repair_count}}"
+      run_as:
+        user_name: aaron.pan@databricks.com
+      environments:
+        - environment_key: Default
+          spec:
+            environment_version: "5"
+      performance_target: PERFORMANCE_OPTIMIZED
