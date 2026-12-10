@@ -1,0 +1,13 @@
+# AI/BI (Lakeview) dashboard over the replication audit table.
+# The audit table is <audit_catalog>.<audit_schema>.audit_logging. The datasets query
+# IDENTIFIER(:audit_table) with audit_table = audit_logging, so catalog and schema
+# come from dataset_catalog / dataset_schema. See README "Replication monitoring dashboard".
+resources:
+  dashboards:
+    replication_monitoring:
+      display_name: Replication monitoring
+      file_path: ../dashboards/replication_monitoring.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${var.dashboard_parent_path}
+      dataset_catalog: ${var.audit_catalog}
+      dataset_schema: ${var.audit_schema}

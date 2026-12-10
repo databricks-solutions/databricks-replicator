@@ -4,6 +4,19 @@ bundle:
   name: data_replication
   uuid: a6cdd5b0-e8f6-477b-be7c-d6ea1da7dc6d
 
+variables:
+  audit_catalog:
+    description: Catalog of the replication audit table the replication monitoring dashboard reads.
+    default: data_replication
+  audit_schema:
+    description: Schema of the replication audit table the replication monitoring dashboard reads.
+    default: audit
+  warehouse_id:
+    description: SQL warehouse the replication monitoring dashboard runs on (the deploying user needs CAN USE).
+  dashboard_parent_path:
+    description: Workspace folder the replication monitoring dashboard is created in.
+    default: /Workspace/Users/${workspace.current_user.userName}/replication_dashboards
+
 include:
   - resources/*.yml
 
