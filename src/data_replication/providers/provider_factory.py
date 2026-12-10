@@ -7,8 +7,9 @@ the execution of backup, replication, and reconciliation operations.
 
 import json
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, List, Optional, Type
+from typing import TYPE_CHECKING, Callable, List, Optional, Set, Type
 
 from databricks.connect import DatabricksSession
 from databricks.sdk import WorkspaceClient
@@ -33,7 +34,6 @@ from ..constants import (
     DICT_FOR_CREATION_TAG_POLICY,
     DICT_FOR_UPDATE_EXTERNAL_LOCATION,
     DICT_FOR_UPDATE_STORAGE_CREDENTIAL,
-    DICT_FOR_UPDATE_TAG_POLICY,
 )
 from ..databricks_operations import DatabricksOperations
 from ..utils import (
@@ -44,6 +44,113 @@ from ..utils import (
 
 if TYPE_CHECKING:
     from .base_provider import BaseProvider
+
+
+@dataclass
+class TagPolicyPlan:
+    """Outcome of merging a source tag policy into an existing target policy."""
+
+    new_description: Optional[str]  # None: leave the target description alone
+    new_values: List[str]  # full allowed-value list to send to the target
+    added: List[str]
+    removed: List[str]
+    kept: List[str]  # target-only values retained (add-only, or assigned)
+    update_mask: Optional[str]  # None: target already matches, no update
+    in_use_check: str  # "not_needed" | "ok" | "failed"
+    in_use_error: Optional[str] = None
+    warnings: List[str] = field(default_factory=list)
+
+
+def _plan_tag_policy_update(
+    *,
+    source_description: Optional[str],
+    source_values: Optional[List[str]],
+    target_description: Optional[str],
+    target_values: Optional[List[str]],
+    overwrite: bool,
+    get_assigned_values: Callable[[], Set[str]],
+) -> TagPolicyPlan:
+    """
+    Decide how to bring an existing target tag policy in line with the source.
+
+    Add-only (overwrite=False): values are only added, never removed; the
+    description is only filled when the target's is empty.
+
+    Overwrite (overwrite=True): the description follows the source and target-only
+    values are removed, except values assigned on the target. If the assignment
+    lookup fails, every target-only value is kept (fail closed) and the failure is
+    reported in the plan.
+
+    get_assigned_values is only invoked when overwrite is set and the target has
+    values the source lacks.
+    """
+    src = list(dict.fromkeys(source_values or []))
+    tgt = list(dict.fromkeys(target_values or []))
+    src_set, tgt_set = set(src), set(tgt)
+    added = [v for v in src if v not in tgt_set]
+    target_only = [v for v in tgt if v not in src_set]
+
+    in_use_check = "not_needed"
+    in_use_error = None
+    warnings: List[str] = []
+
+    if overwrite:
+        if target_only:
+            try:
+                assigned = set(get_assigned_values())
+                in_use_check = "ok"
+            except Exception as e:
+                assigned = set(target_only)
+                in_use_check = "failed"
+                in_use_error = str(e)
+                warnings.append(
+                    f"Could not read assigned values ({in_use_error}); keeping "
+                    f"target-only values {target_only} instead of removing them"
+                )
+        else:
+            assigned = set()
+        kept = [v for v in target_only if v in assigned]
+        removed = [v for v in target_only if v not in assigned]
+        new_values = src + kept
+        new_description = (
+            source_description
+            if source_description is not None
+            and source_description != target_description
+            else None
+        )
+    else:
+        kept = target_only
+        removed = []
+        new_values = tgt + added
+        new_description = (
+            source_description
+            if not target_description and source_description
+            else None
+        )
+
+    values_changed = set(new_values) != tgt_set
+    fields = []
+    if new_description is not None:
+        fields.append("description")
+    if values_changed:
+        fields.append("values")
+
+    return TagPolicyPlan(
+        new_description=new_description,
+        new_values=new_values,
+        added=added,
+        removed=removed,
+        kept=kept,
+        update_mask=",".join(fields) or None,
+        in_use_check=in_use_check,
+        in_use_error=in_use_error,
+        warnings=warnings,
+    )
+
+
+def _tag_value_names(values) -> List[str]:
+    """Extract allowed value names from SDK Value objects."""
+    return [v.name for v in (values or []) if getattr(v, "name", None)]
 
 
 class ProviderFactory:
@@ -1045,6 +1152,9 @@ class ProviderFactory:
                     f"Found {len(tag_policies_to_replicate)} tag policies on source"
                 )
 
+            tag_policy_cfg = self.config.tag_policy_config
+            overwrite = bool(tag_policy_cfg and tag_policy_cfg.overwrite_tag_policies)
+
             for source_tag_key in tag_policies_to_replicate:
                 start_time = datetime.now(timezone.utc)
 
@@ -1066,15 +1176,7 @@ class ProviderFactory:
                         if k in DICT_FOR_CREATION_TAG_POLICY.keys()
                     }
 
-                    # Build update dict from source tag policy
-                    dict_for_update = {
-                        k: getattr(source_tag_policy_info, k, None)
-                        for k, v in source_tag_policy_info.as_dict().items()
-                        if k in DICT_FOR_UPDATE_TAG_POLICY.keys()
-                    }
-
                     dict_for_creation["tag_key"] = target_tag_key
-                    dict_for_update["tag_key"] = target_tag_key
 
                     # Check if target tag policy already exists
                     policy_exists = False
@@ -1084,30 +1186,92 @@ class ProviderFactory:
                             target_tag_key
                         )
                         policy_exists = True
-                        self.logger.info(
-                            f"Target tag policy {target_tag_key} already exists, will update properties"
-                        )
                     except Exception:
                         # Policy doesn't exist, we'll create it
                         pass
 
+                    source_names = _tag_value_names(source_tag_policy_info.values)
                     if not policy_exists:
                         _ = self.target_db_ops.create_tag_policy(dict_for_creation)
                         self.logger.info(f"Created tag policy {target_tag_key}")
-                    else:
-                        dict_for_update_target = {
-                            k: getattr(target_tag_policy_info, k, None)
-                            for k, v in target_tag_policy_info.as_dict().items()
-                            if k in DICT_FOR_UPDATE_TAG_POLICY.keys()
+                        details = {
+                            "source_tag_key": source_tag_key,
+                            "target_tag_key": target_tag_key,
+                            "policy_existed": False,
+                            "mode": "create",
+                            "description_before": None,
+                            "description_after": source_tag_policy_info.description,
+                            "values_before": None,
+                            "values_after": source_names,
                         }
-
-                        if dict_for_update != dict_for_update_target:
-                            _ = self.target_db_ops.update_tag_policy(dict_for_update)
-                            self.logger.info(f"Updated tag policy {target_tag_key}")
+                    else:
+                        target_desc = target_tag_policy_info.description
+                        target_names = _tag_value_names(target_tag_policy_info.values)
+                        plan = _plan_tag_policy_update(
+                            source_description=source_tag_policy_info.description,
+                            source_values=source_names,
+                            target_description=target_desc,
+                            target_values=target_names,
+                            overwrite=overwrite,
+                            get_assigned_values=lambda: (
+                                self.target_db_ops.get_tag_policy_assigned_values(
+                                    target_tag_key
+                                )
+                            ),
+                        )
+                        for warning in plan.warnings:
+                            self.logger.warning(
+                                f"Tag policy {target_tag_key}: {warning}"
+                            )
+                        if plan.update_mask:
+                            dict_for_update = {
+                                "tag_key": target_tag_key,
+                                "description": (
+                                    plan.new_description
+                                    if plan.new_description is not None
+                                    else target_desc
+                                ),
+                                "values": [{"name": n} for n in plan.new_values],
+                            }
+                            _ = self.target_db_ops.update_tag_policy(
+                                dict_for_update, update_mask=plan.update_mask
+                            )
+                            self.logger.info(
+                                f"Updated tag policy {target_tag_key} "
+                                f"(mode={'overwrite' if overwrite else 'add_only'}, "
+                                f"mask={plan.update_mask}, added={plan.added}, "
+                                f"removed={plan.removed}, kept={plan.kept})"
+                            )
                         else:
                             self.logger.info(
                                 f"Tag policy {target_tag_key} already up to date"
                             )
+                        details = {
+                            "source_tag_key": source_tag_key,
+                            "target_tag_key": target_tag_key,
+                            "policy_existed": True,
+                            "mode": "overwrite" if overwrite else "add_only",
+                            "updated": bool(plan.update_mask),
+                            "update_mask": plan.update_mask,
+                            "description_before": target_desc,
+                            "description_after": (
+                                plan.new_description
+                                if plan.new_description is not None
+                                else target_desc
+                            ),
+                            "values_before": target_names,
+                            "values_after": plan.new_values,
+                            "values_added": plan.added,
+                            "values_removed": plan.removed,
+                            "values_kept_target_only": (
+                                plan.kept if not overwrite else []
+                            ),
+                            "values_kept_in_use": plan.kept if overwrite else [],
+                            "in_use_check": plan.in_use_check,
+                            "warnings": plan.warnings,
+                        }
+                        if plan.in_use_error:
+                            details["in_use_check_error"] = plan.in_use_error
 
                     end_time = datetime.now(timezone.utc)
                     duration = (end_time - start_time).total_seconds()
@@ -1127,11 +1291,7 @@ class ProviderFactory:
                             start_time=start_time.isoformat(),
                             end_time=end_time.isoformat(),
                             duration_seconds=duration,
-                            details={
-                                "source_tag_key": source_tag_key,
-                                "target_tag_key": target_tag_key,
-                                "policy_existed": policy_exists,
-                            },
+                            details=details,
                         )
                     )
 

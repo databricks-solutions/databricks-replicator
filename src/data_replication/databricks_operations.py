@@ -7,7 +7,7 @@ schemas, and tables.
 
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Set
 
 from databricks.connect import DatabricksSession
 from databricks.sdk import WorkspaceClient
@@ -1969,6 +1969,39 @@ class DatabricksOperations:
             return updated_tag_policy
         except Exception as e:
             raise Exception(f"Failed to update tag policy: {str(e)}") from e
+
+    def get_tag_policy_assigned_values(self, tag_key: str) -> Set[str]:
+        """
+        Get the distinct values of a tag key that are assigned to any catalog,
+        schema, table, volume or column in the metastore.
+
+        Reads system.information_schema, so it only sees objects the current
+        identity can see. Errors propagate: callers must treat a failed read as
+        "unknown", never as "unassigned".
+
+        Args:
+            tag_key: Tag policy key
+
+        Returns:
+            Set of assigned tag values (empty if none)
+        """
+        key = tag_key.replace("'", "''")
+        rows = self.spark.sql(
+            f"""
+            SELECT DISTINCT tag_value FROM (
+              SELECT tag_value FROM system.information_schema.catalog_tags WHERE tag_name = '{key}'
+              UNION ALL
+              SELECT tag_value FROM system.information_schema.schema_tags WHERE tag_name = '{key}'
+              UNION ALL
+              SELECT tag_value FROM system.information_schema.table_tags WHERE tag_name = '{key}'
+              UNION ALL
+              SELECT tag_value FROM system.information_schema.volume_tags WHERE tag_name = '{key}'
+              UNION ALL
+              SELECT tag_value FROM system.information_schema.column_tags WHERE tag_name = '{key}'
+            )
+            """
+        ).collect()
+        return {row[0] for row in rows if row[0] is not None}
 
     def show_create_table_ddl(self, table_name: str) -> str:
         """
