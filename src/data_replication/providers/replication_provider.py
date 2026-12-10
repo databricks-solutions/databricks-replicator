@@ -6,6 +6,7 @@ streaming tables, materialized views, and intermediate catalogs.
 """
 
 import re
+from copy import deepcopy
 from datetime import datetime, timezone
 from time import sleep
 from typing import Dict, List, Optional, Tuple
@@ -67,6 +68,7 @@ from ..utils import (
     get_workspace_url_from_host,
     map_cloud_url,
     merge_maps,
+    merge_models_recursive,
     recursive_substitute,
     replace_cloud_url,
     retry_with_logging,
@@ -407,6 +409,30 @@ class ReplicationProvider(BaseProvider):
         if results:
             self.audit_logger.log_results(results)
         return results
+
+    def _get_tables(self, schema_config, table_list):
+        """
+        Discover tables; replayed (source: intermediate) tables skip the shared catalog.
+
+        The base discovery filters explicit tables by type against the shared source,
+        which fails once that source is gone. A replay never reads the source, so its
+        table is kept as configured; the target type is checked in the DML path.
+        """
+        if not table_list:
+            return super()._get_tables(schema_config, table_list)
+        replay, shared = [], []
+        for table_config in table_list:
+            merged = merge_models_recursive(deepcopy(schema_config), table_config)
+            cfg = merged.replication_config
+            if cfg is not None and self._replays_from_intermediate(cfg):
+                replay.append(table_config)
+            else:
+                shared.append(table_config)
+        if not replay:
+            return super()._get_tables(schema_config, table_list)
+        kept = super()._get_tables(schema_config, shared) if shared else []
+        excluded = {t.table_name for t in (schema_config.exclude_tables or [])}
+        return kept + [t for t in replay if t.table_name not in excluded]
 
     def _replicate_table(
         self,

@@ -537,3 +537,50 @@ class TestReplayRoutesBeforeSharedChecks:
         assert shared_type_checks == []
         assert p.db_ops.get_table_fields.call_args_list
         assert all(c.args[0] != SRC for c in p.db_ops.get_table_fields.call_args_list)
+
+
+class TestReplayTableDiscovery:
+    """Table discovery must not probe the shared catalog for a replayed table."""
+
+    def test_replay_table_skips_shared_type_filter(self):
+        from data_replication.config.models import (
+            ConcurrencyConfig,
+            SchemaConfig,
+            TableType,
+        )
+
+        p, _ = _dml_provider(missing=(SRC,))
+        p.processed_objects, p.completed_objects, p.shared_tables = [], [], []
+        p.catalog_name = "tgt"
+        p.db_ops.filter_tables_by_type.side_effect = AssertionError(
+            "shared catalog probed"
+        )
+        schema = SchemaConfig(
+            schema_name="s",
+            table_types=[TableType.STREAMING_TABLE],
+            concurrency=ConcurrencyConfig(),
+        )
+        tables = p._get_tables(schema, [_dml(source="intermediate")])
+        assert [t.table_name for t in tables] == ["t"]
+        p.db_ops.filter_tables_by_type.assert_not_called()
+
+    def test_shared_table_still_type_filtered(self):
+        from data_replication.config.models import (
+            ConcurrencyConfig,
+            SchemaConfig,
+            TableType,
+        )
+
+        p, _ = _dml_provider()
+        p.processed_objects, p.completed_objects, p.shared_tables = [], [], []
+        p.catalog_name = "tgt"
+        p.db_ops.filter_tables_by_type.side_effect = lambda c, s, names, types, *a: (
+            names
+        )
+        schema = SchemaConfig(
+            schema_name="s",
+            table_types=[TableType.STREAMING_TABLE],
+            concurrency=ConcurrencyConfig(),
+        )
+        p._get_tables(schema, [_dml()])
+        p.db_ops.filter_tables_by_type.assert_called_once()
