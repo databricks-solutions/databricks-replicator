@@ -59,6 +59,9 @@ class TagPolicyPlan:
     in_use_check: str  # "not_needed" | "ok" | "failed"
     in_use_error: Optional[str] = None
     warnings: List[str] = field(default_factory=list)
+    # True when the target allows no values at all (every assignment is
+    # rejected). Add-only then opens the policy to the source values.
+    target_had_no_values: bool = False
 
 
 def _plan_tag_policy_update(
@@ -94,6 +97,13 @@ def _plan_tag_policy_update(
     in_use_error = None
     warnings: List[str] = []
 
+    target_had_no_values = not tgt
+    if target_had_no_values and added and not overwrite:
+        warnings.append(
+            f"target allows no values, so adding {added} makes them the only "
+            "allowed values on target"
+        )
+
     if overwrite:
         if target_only:
             try:
@@ -114,8 +124,7 @@ def _plan_tag_policy_update(
         new_values = src + kept
         new_description = (
             source_description
-            if source_description is not None
-            and source_description != target_description
+            if source_description and source_description != target_description
             else None
         )
     else:
@@ -145,6 +154,7 @@ def _plan_tag_policy_update(
         in_use_check=in_use_check,
         in_use_error=in_use_error,
         warnings=warnings,
+        target_had_no_values=target_had_no_values,
     )
 
 
@@ -1159,6 +1169,7 @@ class ProviderFactory:
 
             for source_tag_key in tag_policies_to_replicate:
                 start_time = datetime.now(timezone.utc)
+                result_warning: Optional[str] = None
 
                 try:
                     target_tag_key = source_tag_key  # Use same key on target
@@ -1248,6 +1259,7 @@ class ProviderFactory:
                             self.logger.info(
                                 f"Tag policy {target_tag_key} already up to date"
                             )
+                        result_warning = "; ".join(plan.warnings) or None
                         details = {
                             "source_tag_key": source_tag_key,
                             "target_tag_key": target_tag_key,
@@ -1270,6 +1282,7 @@ class ProviderFactory:
                             ),
                             "values_kept_in_use": plan.kept if overwrite else [],
                             "in_use_check": plan.in_use_check,
+                            "target_had_no_values": plan.target_had_no_values,
                             "warnings": plan.warnings,
                         }
                         if plan.in_use_error:
@@ -1294,6 +1307,9 @@ class ProviderFactory:
                             end_time=end_time.isoformat(),
                             duration_seconds=duration,
                             details=details,
+                            # Warnings (e.g. failed assignment check) stay visible
+                            # in the audit table and summary while status is success.
+                            error_message=result_warning,
                         )
                     )
 

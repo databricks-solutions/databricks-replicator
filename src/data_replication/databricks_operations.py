@@ -38,7 +38,7 @@ from data_replication.constants import (
     DELTA_HISTORY_LOOKBACK_COMMITS,
 )
 from data_replication.exceptions import TableNotFoundError
-from data_replication.sql_utils import quote_table_name
+from data_replication.sql_utils import quote_string, quote_table_name
 from data_replication.utils import (
     get_spark_current_user,
     get_spark_workspace_url,
@@ -1985,19 +1985,19 @@ class DatabricksOperations:
         Returns:
             Set of assigned tag values (empty if none)
         """
-        key = tag_key.replace("'", "''")
+        key = quote_string(tag_key)
         rows = self.spark.sql(
             f"""
             SELECT DISTINCT tag_value FROM (
-              SELECT tag_value FROM system.information_schema.catalog_tags WHERE tag_name = '{key}'
+              SELECT tag_value FROM system.information_schema.catalog_tags WHERE tag_name = {key}
               UNION ALL
-              SELECT tag_value FROM system.information_schema.schema_tags WHERE tag_name = '{key}'
+              SELECT tag_value FROM system.information_schema.schema_tags WHERE tag_name = {key}
               UNION ALL
-              SELECT tag_value FROM system.information_schema.table_tags WHERE tag_name = '{key}'
+              SELECT tag_value FROM system.information_schema.table_tags WHERE tag_name = {key}
               UNION ALL
-              SELECT tag_value FROM system.information_schema.volume_tags WHERE tag_name = '{key}'
+              SELECT tag_value FROM system.information_schema.volume_tags WHERE tag_name = {key}
               UNION ALL
-              SELECT tag_value FROM system.information_schema.column_tags WHERE tag_name = '{key}'
+              SELECT tag_value FROM system.information_schema.column_tags WHERE tag_name = {key}
             )
             """
         ).collect()

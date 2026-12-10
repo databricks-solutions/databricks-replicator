@@ -293,13 +293,26 @@ class TestGetTagPolicyAssignedValues:
             assert f"system.information_schema.{table}" in sql
         assert sql.count("tag_name = 'i71_env'") == 5
 
-    def test_escapes_single_quotes_in_key(self):
+    @pytest.mark.parametrize(
+        "key,literal",
+        [
+            ("o'brien", r"'o\'brien'"),
+            ("a\\b", r"'a\\b'"),
+            ("a\\b'c", r"'a\\b\'c'"),
+            ("x'); DROP TABLE t; --", r"'x\'); DROP TABLE t; --'"),
+        ],
+    )
+    def test_key_is_rendered_as_escaped_literal(self, key, literal):
+        # Databricks SQL reads '' as two adjacent literals, so quotes must be
+        # backslash-escaped (sql_utils.quote_string) for the lookup to match.
         spark = MagicMock()
         spark.sql.return_value.collect.return_value = []
         ops = DatabricksOperations(spark=spark, workspace_client=MagicMock())
 
-        assert ops.get_tag_policy_assigned_values("o'brien") == set()
-        assert "tag_name = 'o''brien'" in spark.sql.call_args.args[0]
+        assert ops.get_tag_policy_assigned_values(key) == set()
+        sql = spark.sql.call_args.args[0]
+        assert sql.count(f"tag_name = {literal}") == 5
+        assert "''" not in sql
 
 
 # ---------- _plan_tag_policy_update (pure merge logic) ----------
@@ -395,6 +408,49 @@ class TestPlanTagPolicyUpdate:
         assert p.update_mask is None
         assert p.in_use_check == "not_needed"
         assert p.removed == []
+
+
+class TestPlanNoValues:
+    def test_add_only_empty_target_adds_and_flags(self):
+        # A target policy with no allowed values rejects every assignment, so
+        # add-only opens it to the source values (additive) and flags it.
+        p = _plan(tgt=(), src=("dev", "prod"), tgt_desc="d")
+        assert p.new_values == ["dev", "prod"]
+        assert p.added == ["dev", "prod"]
+        assert p.target_had_no_values is True
+        assert p.update_mask == "values"
+        assert any("allows no values" in w for w in p.warnings)
+
+    def test_add_only_nonempty_target_is_not_flagged(self):
+        assert _plan().target_had_no_values is False
+
+    def test_overwrite_empty_source_keeps_assigned_values(self):
+        # Clearing a value that is still assigned orphans the assignment, so
+        # the assigned value stays and only unassigned target values go.
+        p = _plan(src=(), tgt=("x", "y"), overwrite=True, assigned=("x",))
+        assert p.new_values == ["x"]
+        assert p.removed == ["y"]
+        assert p.kept == ["x"]
+        assert p.update_mask == "values"
+
+    def test_overwrite_empty_source_clears_when_nothing_assigned(self):
+        p = _plan(src=(), tgt=("x", "y"), overwrite=True, assigned=())
+        assert p.new_values == []
+        assert p.removed == ["x", "y"]
+        assert p.update_mask == "values"
+
+    def test_overwrite_both_empty_is_noop(self):
+        p = _plan(src=(), tgt=(), overwrite=True, src_desc=None, tgt_desc=None)
+        assert p.new_values == []
+        assert p.update_mask is None
+        assert p.in_use_check == "not_needed"
+
+    def test_overwrite_empty_source_description_does_not_blank_target(self):
+        p = _plan(
+            overwrite=True, src_desc="", tgt_desc="old", src=("prod",), tgt=("prod",)
+        )
+        assert p.new_description is None
+        assert p.update_mask is None
 
 
 # ---------- _replicate_tag_policies merge behaviour ----------
@@ -554,3 +610,45 @@ class TestReplicateTagPolicyMerge:
         assert r.details["mode"] == "create"
         assert r.details["values_after"] == ["dev", "prod"]
         assert r.details["values_before"] is None
+
+
+class TestMergeWarnings:
+    def test_in_use_failure_surfaces_as_error_message(self, factory_instance):
+        inst, src, tgt = factory_instance(
+            tag_policies_cfg=TagPolicyConfig(
+                tag_policies=["i71_env"], overwrite_tag_policies=True
+            ),
+        )
+        src.get_tag_policy.return_value = _tp("d", ["dev", "prod"])
+        tgt.get_tag_policy.return_value = _tp("d", ["prod", "staging"])
+        tgt.get_tag_policy_assigned_values.side_effect = RuntimeError("denied")
+
+        [r] = inst._replicate_tag_policies()
+
+        assert r.status == "success"
+        assert "denied" in r.error_message
+        assert r.details["in_use_check"] == "failed"
+
+    def test_clean_run_has_no_error_message(self, factory_instance):
+        inst, src, tgt = factory_instance(
+            tag_policies_cfg=TagPolicyConfig(tag_policies=["i71_env"]),
+        )
+        src.get_tag_policy.return_value = _tp("d", ["prod"])
+        tgt.get_tag_policy.return_value = _tp("d", ["prod"])
+
+        [r] = inst._replicate_tag_policies()
+
+        assert r.error_message is None
+
+    def test_add_only_empty_target_records_flag_and_warning(self, factory_instance):
+        inst, src, tgt = factory_instance(
+            tag_policies_cfg=TagPolicyConfig(tag_policies=["i71_env"]),
+        )
+        src.get_tag_policy.return_value = _tp("d", ["dev", "prod"])
+        tgt.get_tag_policy.return_value = _tp("d", None)
+
+        [r] = inst._replicate_tag_policies()
+
+        assert r.details["target_had_no_values"] is True
+        assert r.details["values_after"] == ["dev", "prod"]
+        assert "allows no values" in r.error_message

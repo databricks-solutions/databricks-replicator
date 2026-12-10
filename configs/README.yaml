@@ -75,6 +75,9 @@ tag_policy_config:
   #   Assignments are read from system.information_schema, so they are only seen for objects the replicator's
   #   identity can see (run as a metastore admin for complete coverage). If assignments cannot be read, no value is
   #   removed and a warning is logged and recorded in the run result. ABAC policies that match on a value are not checked.
+  # A tag policy with no allowed values rejects every assignment. Add-only therefore opens such a target to the
+  # source values (flagged as target_had_no_values and logged as a warning). Overwrite with an empty source clears
+  # unassigned values only; a value that is still assigned is kept, because clearing it would orphan the assignment.
   # Before/after values for every policy are recorded in the run result details.
   overwrite_tag_policies: false
 
