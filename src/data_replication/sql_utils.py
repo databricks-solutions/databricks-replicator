@@ -13,6 +13,9 @@ comments are never rewritten:
 * ``rewrite_catalog_references``: rewrite the catalog in fully qualified
   ``catalog.schema.object`` references (view / MV / ST bodies) when the target
   catalog has a different name.
+* ``has_cluster_by_auto`` / ``rewrite_cluster_by_auto``: detect the
+  ``CLUSTER BY AUTO`` clause and replace it with explicit clustering columns
+  (or drop it) when the target cannot run automatic liquid clustering.
 
 It also holds the quoting helpers used when generating SQL:
 
@@ -24,7 +27,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .constants import UNREPLAYABLE_TBLPROPERTIES
 
@@ -403,6 +406,88 @@ def strip_inline_masks_and_row_filters(ddl: str) -> Tuple[str, List[str]]:
         pos = end
     out.append(_join(tokens[pos:]))
     return "".join(out), removed
+
+
+# ---------------------------------------------------------------------------
+# CLUSTER BY AUTO
+# ---------------------------------------------------------------------------
+
+
+def _cluster_by_auto_spans(tokens: List[_Token]) -> List[Tuple[int, int]]:
+    """
+    Token ranges of top-level ``CLUSTER BY AUTO`` clauses.
+
+    Only statement-level clauses match: ``CLUSTER BY (auto)`` (a column named
+    auto), ``auto`` in backticks, and the words inside comments or string
+    literals are not the clause.
+    """
+    spans: List[Tuple[int, int]] = []
+    depth = 0
+    k = 0
+    while k < len(tokens):
+        t = tokens[k]
+        if t.kind == "punct" and t.text == "(":
+            depth += 1
+        elif t.kind == "punct" and t.text == ")":
+            depth -= 1
+        elif depth == 0 and t.is_word("CLUSTER"):
+            by = _next_sig(tokens, k + 1)
+            auto = _next_sig(tokens, by + 1) if by is not None else None
+            if (
+                by is not None
+                and auto is not None
+                and tokens[by].is_word("BY")
+                and tokens[auto].is_word("AUTO")
+            ):
+                spans.append((k, auto + 1))
+                k = auto + 1
+                continue
+        k += 1
+    return spans
+
+
+def has_cluster_by_auto(ddl: str) -> bool:
+    """True when the DDL contains a statement-level ``CLUSTER BY AUTO`` clause."""
+    return bool(_cluster_by_auto_spans(_tokenize(ddl)))
+
+
+def rewrite_cluster_by_auto(ddl: str, columns: Sequence[Sequence[str]]) -> str:
+    """
+    Replace ``CLUSTER BY AUTO`` with explicit liquid clustering columns.
+
+    Args:
+        ddl: CREATE TABLE statement (for example from ``SHOW CREATE TABLE``).
+        columns: Clustering column paths, one sequence of name parts per column
+            (nested fields have several parts). An empty sequence removes the
+            clause, so the table is created without liquid clustering.
+
+    Returns:
+        The rewritten DDL. Returned unchanged when there is no ``CLUSTER BY AUTO``.
+    """
+    tokens = _tokenize(ddl)
+    spans = _cluster_by_auto_spans(tokens)
+    if not spans:
+        return ddl
+
+    replacement = ""
+    if columns:
+        cols = ", ".join(
+            ".".join(quote_identifier(part) for part in path) for path in columns
+        )
+        replacement = f"CLUSTER BY ({cols})"
+
+    out: List[str] = []
+    pos = 0
+    for start, end in spans:
+        if replacement:
+            out.append(_join(tokens[pos:start]))
+            out.append(replacement)
+        else:
+            # Drop the clause together with the whitespace before it.
+            out.append(_join(tokens[pos : _trim_leading_ws(tokens, start)]))
+        pos = end
+    out.append(_join(tokens[pos:]))
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------

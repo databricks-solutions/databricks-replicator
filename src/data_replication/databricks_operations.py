@@ -635,9 +635,39 @@ class DatabricksOperations:
                 "A WorkspaceClient is required to read predictive optimization"
             )
         table = self.workspace_client.tables.get(full_name=table_name.replace("`", ""))
-        flag = table.effective_predictive_optimization_flag
         return {
             "table_type": table.table_type.value if table.table_type else None,
+            **self._effective_po_fields(table.effective_predictive_optimization_flag),
+        }
+
+    def get_schema_predictive_optimization(self, schema_name: str) -> dict:
+        """
+        Read a schema's effective predictive optimization (PO) flag.
+
+        Used before a table exists on the target: a new managed table inherits its
+        PO flag from the schema (and the schema from the catalog). Same shape as
+        get_table_predictive_optimization, with table_type None.
+
+        Args:
+            schema_name: Full schema name (catalog.schema)
+        Returns:
+            Dictionary with keys table_type (always None), effective_flag,
+            inherited_from_name and inherited_from_type.
+        """
+        if self.workspace_client is None:
+            raise ValueError(
+                "A WorkspaceClient is required to read predictive optimization"
+            )
+        schema = self.workspace_client.schemas.get(schema_name.replace("`", ""))
+        return {
+            "table_type": None,
+            **self._effective_po_fields(schema.effective_predictive_optimization_flag),
+        }
+
+    @staticmethod
+    def _effective_po_fields(flag) -> dict:
+        """effective_flag and inheritance fields of an SDK effective PO flag."""
+        return {
             "effective_flag": flag.value.value if flag and flag.value else None,
             "inherited_from_name": flag.inherited_from_name if flag else None,
             "inherited_from_type": (
