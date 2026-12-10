@@ -154,7 +154,7 @@ By default, tables are dispatched in the order they are listed onto `concurrency
 
 How it works:
 - The probe runs `DESCRIBE DETAIL` once per table, in parallel on `max_workers` threads, before any table is dispatched. It reads `sizeInBytes`, `numFiles` and `format`. A per-table failure (for example a view, or a table the probe cannot read) is logged at debug and leaves that table's size unknown. It never fails the run.
-- The probe has a total deadline, `size_probe_timeout_seconds` (default `300`). Tables not probed by then are treated as unknown size. A hung `DESCRIBE DETAIL` cannot be cancelled, so its thread is left to finish in the background while dispatch continues.
+- The probe has a total deadline, `size_probe_timeout_seconds` (default `300`). Tables not probed by then are treated as unknown size. The deadline covers queued tables too, so a very large catalog can run out of time without anything hanging; a warning gives the count. A hung `DESCRIBE DETAIL` cannot be cancelled, so probes run on daemon threads: dispatch continues and a hung probe cannot keep the process alive.
 - Ordering and admission apply where tables are dispatched. With `process_schemas_in_serial: false` (default) that is catalog-wide. With `true` it is per schema.
 - Admission order (`size_buckets`), applied in list order on each pass:
   1. A table whose bucket is already at `max_concurrent` is skipped, so the tables behind it can still start.
