@@ -144,6 +144,130 @@ class TestUcReplicateDdl:
         assert r.status == "failed"
 
 
+# ---------- CLUSTER BY AUTO on table DDL replay ----------
+
+AUTO_TABLE_DDL = (
+    "CREATE TABLE src.s.t (\n  a INT,\n  b STRING)\nUSING delta\n"
+    "CLUSTER BY AUTO\nTBLPROPERTIES (\n  'delta.enableDeletionVectors' = 'true')"
+)
+
+
+def _po(flag, table_type=None):
+    """Shape returned by DatabricksOperations PO reads."""
+    return {
+        "table_type": table_type,
+        "effective_flag": flag,
+        "inherited_from_name": None,
+        "inherited_from_type": None,
+    }
+
+
+def _auto_provider(
+    *,
+    flag="DISABLE",
+    table_exists=False,
+    clustering=(["a"], ["b"]),
+    po_error=None,
+):
+    p = _uc_provider()
+    p.target_spark.catalog.tableExists.return_value = table_exists
+    p.db_ops.get_table_type.return_value = "MANAGED"
+    p.source_dbops.show_create_table_ddl.return_value = AUTO_TABLE_DDL
+    p.source_dbops.describe_table_detail.return_value = {
+        "clusteringColumns": [list(c) for c in clustering]
+    }
+    if po_error is not None:
+        p.target_dbops.get_schema_predictive_optimization.side_effect = po_error
+        p.target_dbops.get_table_predictive_optimization.side_effect = po_error
+    else:
+        p.target_dbops.get_schema_predictive_optimization.return_value = _po(flag)
+        p.target_dbops.get_table_predictive_optimization.return_value = _po(
+            flag, "MANAGED"
+        )
+    return p
+
+
+class TestClusterByAutoReplay:
+    def test_po_enabled_on_target_keeps_auto(self):
+        p = _auto_provider(flag="ENABLE")
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        assert "CLUSTER BY AUTO" in r.details["step1_query"]
+        assert r.details["cluster_by_auto"] == {
+            "source_clustering": "AUTO",
+            "action": "kept",
+            "target_predictive_optimization": "ENABLE",
+        }
+        p.source_dbops.describe_table_detail.assert_not_called()
+        p.target_dbops.get_schema_predictive_optimization.assert_called_once_with(
+            "`tgt`.`s`"
+        )
+
+    def test_po_disabled_rewrites_to_source_clustering_columns(self):
+        p = _auto_provider(flag="DISABLE")
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        query = r.details["step1_query"]
+        assert "CLUSTER BY (`a`, `b`)" in query
+        assert "AUTO" not in query
+        # The rewritten DDL is what runs on the target.
+        assert sql_calls(p.target_spark) == [query]
+        assert r.details["cluster_by_auto"] == {
+            "source_clustering": "AUTO",
+            "action": "rewritten",
+            "target_clustering_columns": ["a", "b"],
+            "target_predictive_optimization": "DISABLE",
+        }
+        p.logger.warning.assert_called()
+        assert "CLUSTER BY AUTO" in p.logger.warning.call_args[0][0]
+
+    def test_nested_clustering_column_is_quoted_per_part(self):
+        p = _auto_provider(clustering=(["addr", "city"],))
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert "CLUSTER BY (`addr`.`city`)" in r.details["step1_query"]
+        assert r.details["cluster_by_auto"]["target_clustering_columns"] == [
+            "addr.city"
+        ]
+
+    def test_po_disabled_without_source_clustering_drops_clause(self):
+        p = _auto_provider(flag="DISABLE", clustering=())
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        assert "CLUSTER" not in r.details["step1_query"]
+        assert r.details["cluster_by_auto"]["action"] == "dropped"
+        assert r.details["cluster_by_auto"]["target_clustering_columns"] == []
+
+    def test_unreadable_po_rewrites_and_records_unknown_flag(self):
+        p = _auto_provider(po_error=RuntimeError("PERMISSION_DENIED"))
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.status == "success"
+        assert "CLUSTER BY (`a`, `b`)" in r.details["step1_query"]
+        assert r.details["cluster_by_auto"]["target_predictive_optimization"] is None
+        p.logger.warning.assert_called()
+
+    def test_existing_target_table_uses_table_po_read(self):
+        p = _auto_provider(flag="ENABLE", table_exists=True)
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert r.details["cluster_by_auto"]["action"] == "kept"
+        p.target_dbops.get_table_predictive_optimization.assert_called_once_with(
+            "`tgt`.`s`.`t`"
+        )
+        p.target_dbops.get_schema_predictive_optimization.assert_not_called()
+
+    def test_ddl_without_auto_makes_no_po_call(self):
+        p = _uc_provider()
+        p.target_spark.catalog.tableExists.return_value = False
+        p.db_ops.get_table_type.return_value = "MANAGED"
+        p.source_dbops.show_create_table_ddl.return_value = (
+            "CREATE TABLE src.s.t (a INT) USING delta CLUSTER BY (a)"
+        )
+        [r] = p._uc_replicate_ddl("s", table_config())
+        assert "cluster_by_auto" not in r.details
+        p.target_dbops.get_schema_predictive_optimization.assert_not_called()
+        p.target_dbops.get_table_predictive_optimization.assert_not_called()
+        p.source_dbops.describe_table_detail.assert_not_called()
+
+
 # ---------- _uc_replicate_sql_st_mv ----------
 
 
