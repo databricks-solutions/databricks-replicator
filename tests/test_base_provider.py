@@ -1466,3 +1466,82 @@ class TestRetryPlanScope:
         )
         _, tables, _ = p.process_schema(schema)
         assert len(tables) == 2
+
+
+class TestRetryAuditedContainers:
+    def test_handle_exception_result_is_audited(self):
+        p = _provider()
+        p.audit_logger = MagicMock()
+        [r] = p._handle_exception(
+            RuntimeError("no schema"), "processing schema", "c", "s", "", "schema"
+        )
+        p.audit_logger.log_results.assert_called_once_with([r])
+        assert r.status == "failed"
+
+    def test_backup_retry_uses_source_catalog_name(self):
+        from data_replication.retry_failed import build_retry_plan
+
+        p = _provider(uc_object_types=[UCObjectType.TABLE])
+        p.catalog_name = (
+            "prod"  # backup: setup_operation_catalogs returns source catalog
+        )
+        p.db_ops.get_tables_in_schema.return_value = ["t1", "t2"]
+        p.retry_plan = build_retry_plan(
+            [
+                {
+                    "operation_type": "backup",
+                    "catalog_name": "prod",
+                    "schema_name": "s1",
+                    "object_name": "t2",
+                    "object_type": "table",
+                    "error_message": "[THROTTLED]",
+                    "error_code": "THROTTLED",
+                }
+            ],
+            source_run_id="run-1",
+            operation_types={"backup"},
+            include_permanent=False,
+        )
+        from copy import deepcopy
+
+        from data_replication.utils import merge_models_recursive
+
+        schema = merge_models_recursive(
+            deepcopy(p.catalog_config), SchemaConfig(schema_name="s1")
+        )
+        _, tables, _ = p.process_schema(schema)
+        assert [t["table_config"].table_name for t in tables] == ["t2"]
+
+
+class TestRetrySchemaWithoutScope:
+    def test_schema_with_only_permanent_failure_is_not_listed(self):
+        from data_replication.retry_failed import build_retry_plan
+
+        p = _provider(uc_object_types=[UCObjectType.TABLE])
+        p._get_tables = MagicMock()
+        p.retry_plan = build_retry_plan(
+            [
+                {
+                    "operation_type": "replication",
+                    "catalog_name": "c",
+                    "schema_name": "s1",
+                    "object_name": "",
+                    "object_type": "schema",
+                    "error_message": "Table `c`.`s1`.`gone` does not exist",
+                    "error_code": "TABLE_OR_VIEW_NOT_FOUND",
+                }
+            ],
+            source_run_id="run-1",
+            operation_types={"replication", "uc_replication"},
+            include_permanent=False,
+        )
+        from copy import deepcopy
+
+        from data_replication.utils import merge_models_recursive
+
+        schema = merge_models_recursive(
+            deepcopy(p.catalog_config), SchemaConfig(schema_name="s1")
+        )
+
+        assert p.process_schema(schema) == ([], [], [])
+        p._get_tables.assert_not_called()

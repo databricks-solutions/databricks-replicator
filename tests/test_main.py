@@ -443,3 +443,50 @@ def test_main_retry_requires_audit_config():
     with _Main(["replication"], cfg, _args(retry_failed_only="run-1")) as mm:
         assert m.main() == 1
     mm["replication"].assert_not_called()
+
+
+def test_build_retry_command_carries_every_scope_override():
+    import shlex
+
+    args = _args(
+        environment="dev",
+        env_path="e.yaml",
+        profile="P",
+        target_catalogs="c1,c2",
+        target_schemas=None,
+        target_tables="t1,t2",
+        target_volumes="v1",
+        schema_table_filter_expression="table_schema like 'fact_%' AND table_name = 'it''s'",
+        uc_object_types="table,view",
+        table_types="managed",
+        volume_types="managed",
+        concurrency=4,
+        source_host="https://src.example.com",
+        target_host="https://tgt.example.com",
+    )
+    args.operation = "replication"
+    tokens = shlex.split(m.build_retry_command(args, "c.yaml", "run-9"))
+    assert tokens[:6] == [
+        "data-replicator",
+        "c.yaml",
+        "-o",
+        "replication",
+        "--retry-failed-only",
+        "run-9",
+    ]
+    flags = dict(zip(tokens[6::2], tokens[7::2]))
+    assert flags == {
+        "-tc": "c1,c2",
+        "-tb": "t1,t2",
+        "-tv": "v1",
+        "-tfe": "table_schema like 'fact_%' AND table_name = 'it''s'",
+        "-uc": "table,view",
+        "-tt": "managed",
+        "-vt": "managed",
+        "-con": "4",
+        "--source-host": "https://src.example.com",
+        "--target-host": "https://tgt.example.com",
+        "--environment": "dev",
+        "--env-path": "e.yaml",
+        "--profile": "P",
+    }

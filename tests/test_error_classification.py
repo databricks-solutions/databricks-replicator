@@ -62,10 +62,92 @@ def test_classify_error_code_from_message(message, code):
     assert classify_error_code(message) == code
 
 
-def test_permanent_missing_object_wins_over_timeout_text():
-    # A not-found error that also mentions a timeout is still permanent.
-    msg = "[TABLE_OR_VIEW_NOT_FOUND] table missing (Timeout waiting for lock)"
-    assert classify_error_code(msg) == TABLE_OR_VIEW_NOT_FOUND
+@pytest.mark.parametrize(
+    "message, code",
+    [
+        # Transient wording wins over a not-found phrase in the same message.
+        (
+            "[DELTA_CONCURRENT_APPEND] Files were added. The table version 5 does not exist",
+            CONCURRENT_MODIFICATION,
+        ),
+        (
+            "[TEMPORARILY_UNAVAILABLE] table `c`.`s`.`t` does not exist yet, please retry",
+            THROTTLED,
+        ),
+        (
+            "[TABLE_OR_VIEW_NOT_FOUND] table missing (Timeout waiting for lock)",
+            TIMEOUT,
+        ),
+    ],
+)
+def test_transient_wording_is_checked_before_permanent(message, code):
+    assert classify_error_code(message) == code
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Not a table: a storage file that is missing (transient or unknown).
+        "FileNotFoundException: File s3://bucket/part.parquet does not exist",
+        "java.io.FileNotFoundException: File abfss://c@s/x/part-0001.parquet does not exist",
+        # Target-side not-found wording from this repo: recreated on retry.
+        "Source or target schema aaron_dr.repl_test_i43 does not exist.",
+        "Source or Target table does not exist",
+        "Source or target table does not exist for table_grant replication: `c`.`s`.`t`",
+        "Target table does not exist: aaron_dr.s.t",
+        "Target function does not exist for function_grant replication: c.s.f",
+        "Source or target catalog cat does not exist. Skipping catalog tag replication.",
+    ],
+)
+def test_negative_not_found_messages_are_not_permanent(message):
+    assert not is_permanent_error_code(classify_error_code(message))
+
+
+@pytest.mark.parametrize(
+    "message, code",
+    [
+        # Real Databricks / Spark error strings.
+        (
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `c`.`s`.`t` cannot be found. "
+            "Verify the spelling and correctness of the schema and catalog.",
+            TABLE_OR_VIEW_NOT_FOUND,
+        ),
+        (
+            "Table `aaron_dr`.`repl_test_i43`.`i43_gone` does not exist",
+            TABLE_OR_VIEW_NOT_FOUND,
+        ),
+        (
+            "Source table does not exist: `c`.`s`.`t`",
+            TABLE_OR_VIEW_NOT_FOUND,
+        ),
+        (
+            "[SCHEMA_NOT_FOUND] The schema `c`.`s` cannot be found.",
+            SCHEMA_NOT_FOUND,
+        ),
+        (
+            "[CATALOG_NOT_FOUND] The catalog `c` cannot be found.",
+            CATALOG_NOT_FOUND,
+        ),
+        (
+            "[UNRESOLVED_ROUTINE] Cannot resolve routine `c`.`s`.`f` on search path",
+            UNKNOWN_ERROR,
+        ),
+        (
+            "[INSUFFICIENT_PERMISSIONS] Insufficient privileges: User does not have USE SCHEMA on Schema 'c.s'.",
+            PERMISSION_DENIED,
+        ),
+        (
+            "[DELTA_CONCURRENT_DELETE_READ] ConcurrentDeleteReadException: file removed",
+            CONCURRENT_MODIFICATION,
+        ),
+        (
+            "[RESOURCE_EXHAUSTED] Quota exceeded, please retry later",
+            THROTTLED,
+        ),
+    ],
+)
+def test_real_databricks_error_strings(message, code):
+    assert classify_error_code(message) == code
 
 
 def test_permanent_codes_are_the_issue_list():

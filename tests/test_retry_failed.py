@@ -7,7 +7,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from data_replication.constants import (
+    CATALOG_NOT_FOUND,
     PERMISSION_DENIED,
+    SCHEMA_NOT_FOUND,
     TABLE_OR_VIEW_NOT_FOUND,
     THROTTLED,
 )
@@ -71,7 +73,7 @@ def test_load_queries_failed_rows_for_run():
     assert rows == [{"object_name": "t"}]
 
 
-@pytest.mark.parametrize("bad", ["x' OR '1'='1", "run 1", ""])
+@pytest.mark.parametrize("bad", ["x' OR '1'='1", "run 1", "", "a;b", "r\n1", 'a"b'])
 def test_load_rejects_unsafe_run_id(bad):
     with pytest.raises(ValueError, match="run_id"):
         load_failed_audit_rows(MagicMock(), "cat.sch.audit", bad)
@@ -106,8 +108,18 @@ def test_object_not_in_failed_rows_is_excluded():
 
 def test_catalog_and_schema_family_rows_map_to_container_scope():
     rows = [
-        _row(object_type="catalog_tag", schema_name="", object_name=""),
-        _row(object_type="schema_grant", schema_name="s2", object_name="s2"),
+        _row(
+            operation_type="uc_replication",
+            object_type="catalog_tag",
+            schema_name="",
+            object_name="",
+        ),
+        _row(
+            operation_type="uc_replication",
+            object_type="schema_grant",
+            schema_name="s2",
+            object_name="s2",
+        ),
     ]
     plan = _plan(rows)
     assert plan.includes_catalog("tgt")
@@ -215,3 +227,150 @@ def test_container_permanent_failure_is_skipped():
 
 def test_replication_operation_types_constant():
     assert REPLICATION_OPERATION_TYPES == {"replication", "uc_replication"}
+
+
+# ---------- containers, dependencies, target-side wording (review #2, #3) ----------
+
+
+def _uc(**kw):
+    kw.setdefault("operation_type", "uc_replication")
+    return _row(**kw)
+
+
+def test_data_op_catalog_failure_puts_whole_catalog_in_scope():
+    # Per-catalog failure from the factory: no schema, no object, no object_type.
+    row = _row(
+        operation_type="replication",
+        schema_name=None,
+        object_name=None,
+        object_type=None,
+        error_message="boom",
+    )
+    plan = _plan([row])
+    assert plan.includes_catalog("tgt")
+    assert plan.includes_schema("tgt", "any")
+    assert plan.includes_object("tgt", "any", "t")
+    assert not plan.includes_object("other", "s", "t")
+
+
+def test_data_op_schema_failure_puts_whole_schema_in_scope():
+    row = _row(
+        operation_type="backup",
+        schema_name="s",
+        object_name="",
+        object_type="schema",
+        error_message="processing schema failed",
+    )
+    plan = _plan([row], ops={"backup"})
+    assert plan.includes_object("tgt", "s", "anything")
+    assert plan.includes_schema("tgt", "s")
+    assert not plan.includes_object("tgt", "s2", "anything")
+
+
+def test_unknown_object_type_is_treated_as_container():
+    row = _row(object_type="something_new", object_name="x", error_message="boom")
+    plan = _plan([row])
+    assert plan.includes_object("tgt", "s", "other")
+
+
+def test_known_object_failure_stays_per_object():
+    plan = _plan([_row(object_name="bad", error_code=THROTTLED)])
+    assert plan.includes_object("tgt", "s", "bad")
+    assert not plan.includes_object("tgt", "s", "good")
+
+
+def test_transient_parent_schema_makes_permanent_child_retryable():
+    rows = [
+        _uc(
+            object_type="schema", schema_name="s", object_name="s", error_code=THROTTLED
+        ),
+        _uc(object_name="t", error_code=SCHEMA_NOT_FOUND),
+    ]
+    plan = _plan(rows)
+    assert plan.includes_object("tgt", "s", "t")
+    assert plan.skipped_results == []
+
+
+def test_transient_parent_catalog_makes_permanent_child_retryable():
+    rows = [
+        _uc(
+            object_type="catalog",
+            schema_name=None,
+            object_name="tgt",
+            error_code=THROTTLED,
+        ),
+        _uc(object_name="t", error_code=CATALOG_NOT_FOUND),
+    ]
+    plan = _plan(rows)
+    assert plan.includes_object("tgt", "s", "t")
+    assert plan.skipped_results == []
+
+
+def test_permanent_parent_does_not_rescue_child():
+    rows = [
+        _uc(
+            object_type="schema",
+            schema_name="s",
+            object_name="s",
+            error_code=PERMISSION_DENIED,
+        ),
+        _uc(object_name="t", error_code=SCHEMA_NOT_FOUND),
+    ]
+    plan = _plan(rows)
+    assert not plan.includes_object("tgt", "s", "t")
+    assert {r.object_name for r in plan.skipped_results} == {"s", "t"}
+
+
+def test_not_found_without_transient_parent_is_still_skipped():
+    plan = _plan([_uc(object_name="t", error_code=TABLE_OR_VIEW_NOT_FOUND)])
+    assert not plan.includes_object("tgt", "s", "t")
+
+
+def test_target_side_not_found_is_retried():
+    row = _uc(object_name="t", error_message="Source or Target table does not exist")
+    plan = _plan([row])
+    assert plan.includes_object("tgt", "s", "t")
+    assert plan.skipped_results == []
+
+
+def test_skipped_metastore_names_are_scoped_by_name():
+    rows = [
+        _uc(
+            catalog_name=None,
+            schema_name=None,
+            object_name="cred1",
+            object_type="storage_credential",
+            error_code=THROTTLED,
+        )
+    ]
+    plan = _plan(rows)
+    assert plan.includes_metastore("storage_credential", "cred1")
+    assert not plan.includes_metastore("storage_credential", "cred2")
+    assert not plan.includes_metastore("external_location", "cred1")
+
+
+# ---------- run_id pattern (review #8) ----------
+
+
+@pytest.mark.parametrize("ok", ["nightly.2026-12-10", "run:1", "a_b-c.d:e"])
+def test_load_accepts_dotted_and_colon_run_ids(ok):
+    spark = MagicMock()
+    spark.sql.return_value.collect.return_value = []
+    assert load_failed_audit_rows(spark, "cat.sch.audit", ok) == []
+
+
+def test_schema_has_scope_only_when_something_in_it_is_retried():
+    plan = _plan([_row(object_name="bad", error_code=THROTTLED)])
+    assert plan.schema_has_scope("tgt", "s")
+    assert not plan.schema_has_scope("tgt", "other")
+    permanent_only = _plan(
+        [
+            _uc(
+                object_type="schema",
+                schema_name="s",
+                object_name="s",
+                error_code=PERMISSION_DENIED,
+            )
+        ]
+    )
+    assert not permanent_only.schema_has_scope("tgt", "s")

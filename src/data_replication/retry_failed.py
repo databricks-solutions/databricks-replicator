@@ -5,6 +5,15 @@ Retry-failed-only support: select the failed objects of a previous run.
 table and limits processing to those objects. Permanent failures (see
 constants.PERMANENT_ERROR_CODES) are recorded as ``skipped_permanent`` instead of
 being retried, unless ``--include-permanent`` is set.
+
+Scope keys (the "family" of a key):
+- ``object``: one table, view, volume, function, or per-object UC step.
+- ``catalog`` / ``schema``: a UC catalog-level or schema-level step (incl. tags
+  and grants), retried as a unit.
+- ``schema_all`` / ``catalog_all``: a container failure that is not a UC step
+  (setup, listing, an exception escaping processing, a per-catalog failure).
+  Everything under that container is in scope on retry.
+- a metastore object type (``storage_credential``, ...): replicated by name.
 """
 
 import re
@@ -19,18 +28,41 @@ from .error_classification import classify_error_code, is_permanent_error_code
 # Operation types written by each provider (audit operation_type values).
 REPLICATION_OPERATION_TYPES = frozenset({"replication", "uc_replication"})
 
-# object_type families. Rows in a family are keyed at the container level
-# (catalog or schema), so tags/grants of a container are retried together.
+# object_type families. UC catalog/schema steps are keyed at the container level.
 _CATALOG_FAMILY = frozenset({"catalog", "catalog_tag", "catalog_grant"})
 _SCHEMA_FAMILY = frozenset({"schema", "schema_tag", "schema_grant"})
-# Metastore-level object types, replicated once per run (not per catalog).
+# Metastore-level object types, replicated by name once per run.
 METASTORE_TYPES = frozenset({"storage_credential", "external_location", "tag_policy"})
+# Object-level types. Any other type without an object name is a container failure.
+OBJECT_TYPES = frozenset(
+    {
+        "table",
+        "view",
+        "materialized_view",
+        "streaming_table",
+        "volume",
+        "function",
+        "table_comment",
+        "table_tag",
+        "table_grant",
+        "column_comment",
+        "column_tag",
+        "volume_tag",
+        "volume_grant",
+        "function_grant",
+    }
+)
+# Codes that name a missing object. Only these are rescued by a retried parent.
+_NOT_FOUND_CODES = frozenset(
+    {"TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "CATALOG_NOT_FOUND"}
+)
 
-RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+# Run ids are plain identifiers; dots and colons are allowed (e.g. nightly.2026-12-10).
+RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_.:-]+")
 
-# Scope key: (family, catalog, schema, name). Family is "catalog", "schema",
-# "object" (tables, volumes, functions, ...) or a metastore object type.
+# Scope key: (family, catalog, schema, name), all lower case.
 Key = Tuple[str, str, str, str]
+_CONTAINER_FAMILIES = frozenset({"catalog", "schema", "schema_all", "catalog_all"})
 
 
 def load_failed_audit_rows(
@@ -46,17 +78,23 @@ def load_failed_audit_rows(
 
 
 def _key_for(row: Dict[str, Any]) -> Key:
+    operation = row.get("operation_type") or ""
     object_type = (row.get("object_type") or "").lower()
     catalog = (row.get("catalog_name") or "").lower()
     schema = (row.get("schema_name") or "").lower()
     name = (row.get("object_name") or "").lower()
-    if object_type in METASTORE_TYPES or not catalog:
+    if object_type in METASTORE_TYPES:
         return (object_type, "", "", name)
-    if object_type in _CATALOG_FAMILY:
+    if operation == "uc_replication" and object_type in _CATALOG_FAMILY:
         return ("catalog", catalog, "", "")
-    if object_type in _SCHEMA_FAMILY:
+    if operation == "uc_replication" and object_type in _SCHEMA_FAMILY:
         return ("schema", catalog, schema, "")
-    return ("object", catalog, schema, name)
+    if object_type in OBJECT_TYPES and name:
+        return ("object", catalog, schema, name)
+    if schema:
+        return ("schema_all", catalog, schema, "")
+    # Catalog-level (or run-wide when catalog is empty) container failure.
+    return ("catalog_all", catalog, "", "")
 
 
 def _code_for(row: Dict[str, Any]) -> str:
@@ -73,17 +111,58 @@ class RetryPlan:
     active: Set[Key] = field(default_factory=set)
     skipped_results: List[RunResult] = field(default_factory=list)
 
+    def _any(self, *keys: Key) -> bool:
+        return any(key in self.active for key in keys)
+
     def includes_catalog(self, catalog: str) -> bool:
-        return ("catalog", catalog.lower(), "", "") in self.active
+        c = catalog.lower()
+        return self._any(
+            ("catalog", c, "", ""),
+            ("catalog_all", c, "", ""),
+            ("catalog_all", "", "", ""),
+        )
 
     def includes_schema(self, catalog: str, schema: str) -> bool:
-        return ("schema", catalog.lower(), schema.lower(), "") in self.active
+        c, s = catalog.lower(), schema.lower()
+        return self._any(
+            ("schema", c, s, ""),
+            ("schema_all", c, s, ""),
+            ("catalog_all", c, "", ""),
+            ("catalog_all", "", "", ""),
+        )
 
     def includes_object(self, catalog: str, schema: str, name: str) -> bool:
-        return ("object", catalog.lower(), schema.lower(), name.lower()) in self.active
+        c, s, n = catalog.lower(), schema.lower(), name.lower()
+        return self._any(
+            ("object", c, s, n),
+            ("schema_all", c, s, ""),
+            ("catalog_all", c, "", ""),
+            ("catalog_all", "", "", ""),
+        )
+
+    def schema_has_scope(self, catalog: str, schema: str) -> bool:
+        """True when a schema needs listing on retry (its objects or its UC steps)."""
+        c, s = catalog.lower(), schema.lower()
+        return self.includes_schema(c, s) or any(
+            key[0] == "object" and key[1] == c and key[2] == s for key in self.active
+        )
 
     def has_metastore_type(self, object_type: str) -> bool:
         return any(key[0] == object_type for key in self.active)
+
+    def includes_metastore(self, object_type: str, name: str) -> bool:
+        return (object_type, "", "", name.lower()) in self.active
+
+
+def _parent_active(active: Set[Key], catalog: str, schema: str) -> bool:
+    """True when the object's parent schema or catalog is being retried."""
+    return (
+        ("schema", catalog, schema, "") in active
+        or ("schema_all", catalog, schema, "") in active
+        or ("catalog", catalog, "", "") in active
+        or ("catalog_all", catalog, "", "") in active
+        or ("catalog_all", "", "", "") in active
+    )
 
 
 def build_retry_plan(
@@ -96,8 +175,10 @@ def build_retry_plan(
     """Build the retry plan from failed audit rows of one run.
 
     An object is skipped as permanent only when every failure recorded for it
-    is permanent; otherwise it is retried (a transient failure may be hidden
-    behind a permanent one).
+    is permanent. Two exceptions keep it retryable:
+    - a not-found error on an object whose parent schema or catalog is being
+      retried (the retry recreates the parent first);
+    - a target-side not-found (classified UNKNOWN, see error_classification).
     """
     ops = set(operation_types)
     codes_by_key: Dict[Key, Set[str]] = {}
@@ -109,43 +190,68 @@ def build_retry_plan(
         codes_by_key.setdefault(key, set()).add(_code_for(row))
         rows_by_key.setdefault(key, []).append(row)
 
-    plan = RetryPlan(source_run_id=source_run_id, include_permanent=include_permanent)
+    def permanent(key: Key) -> bool:
+        return all(is_permanent_error_code(c) for c in codes_by_key[key])
+
+    # Containers first: an object's retry depends on whether its parent retries.
+    active: Set[Key] = set()
+    for key in codes_by_key:
+        if key[0] in _CONTAINER_FAMILIES and (not permanent(key) or include_permanent):
+            active.add(key)
+    for key in codes_by_key:
+        if key[0] in _CONTAINER_FAMILIES or key[0] in METASTORE_TYPES:
+            continue
+        codes = codes_by_key[key]
+        if permanent(key) and not include_permanent:
+            rescued = codes <= _NOT_FOUND_CODES and _parent_active(
+                active, key[1], key[2]
+            )
+            if not rescued:
+                continue
+        active.add(key)
+    for key in codes_by_key:
+        if key[0] in METASTORE_TYPES and (not permanent(key) or include_permanent):
+            active.add(key)
+
+    plan = RetryPlan(
+        source_run_id=source_run_id,
+        include_permanent=include_permanent,
+        active=active,
+    )
     now = datetime.now(timezone.utc).isoformat()
     for key, codes in codes_by_key.items():
-        permanent = all(is_permanent_error_code(c) for c in codes)
-        if permanent and not include_permanent:
-            code = sorted(codes)[0]
-            seen: Set[tuple] = set()
-            for row in rows_by_key[key]:
-                ident = (
-                    row.get("operation_type"),
-                    row.get("catalog_name"),
-                    row.get("schema_name"),
-                    row.get("object_name"),
-                    row.get("object_type"),
+        if key in active or include_permanent:
+            continue
+        code = sorted(codes)[0]
+        seen: Set[tuple] = set()
+        for row in rows_by_key[key]:
+            ident = (
+                row.get("operation_type"),
+                row.get("catalog_name"),
+                row.get("schema_name"),
+                row.get("object_name"),
+                row.get("object_type"),
+            )
+            if ident in seen:
+                continue
+            seen.add(ident)
+            plan.skipped_results.append(
+                RunResult(
+                    operation_type=row.get("operation_type") or "replication",
+                    catalog_name=row.get("catalog_name") or None,
+                    schema_name=row.get("schema_name") or None,
+                    object_name=row.get("object_name") or None,
+                    object_type=row.get("object_type") or None,
+                    status=SKIPPED_PERMANENT_STATUS,
+                    start_time=now,
+                    end_time=now,
+                    duration_seconds=0.0,
+                    error_message=(
+                        f"Skipped on retry: permanent error {code} in run "
+                        f"{source_run_id}. Use --include-permanent to retry."
+                    ),
+                    error_code=code,
+                    details={"source_run_id": source_run_id},
                 )
-                if ident in seen:
-                    continue
-                seen.add(ident)
-                plan.skipped_results.append(
-                    RunResult(
-                        operation_type=row.get("operation_type") or "replication",
-                        catalog_name=row.get("catalog_name") or None,
-                        schema_name=row.get("schema_name") or None,
-                        object_name=row.get("object_name") or None,
-                        object_type=row.get("object_type") or None,
-                        status=SKIPPED_PERMANENT_STATUS,
-                        start_time=now,
-                        end_time=now,
-                        duration_seconds=0.0,
-                        error_message=(
-                            f"Skipped on retry: permanent error {code} in run "
-                            f"{source_run_id}. Use --include-permanent to retry."
-                        ),
-                        error_code=code,
-                        details={"source_run_id": source_run_id},
-                    )
-                )
-        else:
-            plan.active.add(key)
+            )
     return plan

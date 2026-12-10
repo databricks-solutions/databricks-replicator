@@ -6,6 +6,7 @@ different components to log operations to audit tables.
 """
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,16 @@ from data_replication.utils import get_spark_current_user
 from ..config.models import (
     RunResult,
 )
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    return bool(
+        re.search(
+            r"TABLE_OR_VIEW_NOT_FOUND|cannot be found|does not exist|not found",
+            str(exc),
+            re.IGNORECASE,
+        )
+    ) and not re.search(r"PERMISSION|denied", str(exc), re.IGNORECASE)
 
 
 class AuditLogger:
@@ -101,7 +112,7 @@ class AuditLogger:
             )
 
         # Upgrade audit tables created before the error_code column existed.
-        self._ensure_error_code_column()
+        self.write_error_code = self._ensure_error_code_column()
 
         create_table_sql = f"""
         CREATE TABLE IF NOT EXISTS {self.audit_table} (
@@ -128,23 +139,59 @@ class AuditLogger:
         self.logger.debug(f"Creating audit table with SQL: {create_table_sql}")
         self.spark.sql(create_table_sql)
 
-    def _ensure_error_code_column(self) -> None:
+    def _ensure_error_code_column(self) -> bool:
         """Add the error_code column to an existing audit table that lacks it.
 
-        A missing table is left to CREATE TABLE IF NOT EXISTS, which includes the
-        column. Column order matches the write schema (error_code last).
+        Returns True when rows may be written with error_code. Upgrading needs
+        ALTER privileges that a MODIFY-only principal may not have, and concurrent
+        runs may race, so any failure falls back to writing without error_code
+        (with a warning) instead of failing the run. A missing table is created
+        by CREATE TABLE, which includes the column.
         """
         try:
-            existing = {c.lower() for c in self.spark.table(self.audit_table).columns}
-        except Exception:
-            return
-        if "error_code" not in existing:
-            self.logger.info(
-                f"Adding error_code column to audit table {self.audit_table}"
+            existing = self._column_names()
+        except Exception as e:
+            if _is_missing_table_error(e):
+                return True
+            self.logger.warning(
+                f"Cannot inspect audit table {self.audit_table}; writing audit rows "
+                f"without error_code: {e}"
             )
+            return False
+        if "error_code" in existing:
+            return True
+        self.logger.info(f"Adding error_code column to audit table {self.audit_table}")
+        try:
             self.spark.sql(
                 f"ALTER TABLE {self.audit_table} ADD COLUMNS (error_code STRING)"
             )
+            return True
+        except Exception as e:
+            msg = str(e).lower()
+            if "already exists" in msg or "concurrent" in msg:
+                # Another run upgraded the table first; re-check.
+                try:
+                    if "error_code" in self._column_names():
+                        return True
+                except Exception:
+                    pass
+            self.logger.warning(
+                f"Could not add error_code column to audit table {self.audit_table} "
+                f"({e}); writing audit rows without error_code"
+            )
+            return False
+
+    def _column_names(self) -> set:
+        return {c.lower() for c in self.spark.table(self.audit_table).columns}
+
+    def _for_write(self, rows: list, schema: StructType):
+        """Drop the error_code value and field when this logger writes without it."""
+        if self.write_error_code:
+            return rows, schema
+        return (
+            [tuple(row[:-1]) for row in rows],
+            StructType([f for f in schema.fields if f.name != "error_code"]),
+        )
 
     def log_results(self, results: List[RunResult]) -> None:
         """
@@ -231,6 +278,7 @@ class AuditLogger:
         )
 
         try:
+            audit_data, schema = self._for_write(audit_data, schema)
             audit_df = self.spark.createDataFrame(audit_data, schema)
             audit_df.write.mode("append").saveAsTable(self.audit_table)
             self.logger.debug(
@@ -324,6 +372,7 @@ class AuditLogger:
         )
 
         try:
+            audit_data, schema = self._for_write(audit_data, schema)
             audit_df = self.spark.createDataFrame(audit_data, schema)
             audit_df.write.mode("append").saveAsTable(self.audit_table)
         except Exception as e:

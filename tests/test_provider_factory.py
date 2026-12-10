@@ -829,3 +829,88 @@ class TestRetryFailedOnly:
 
         assert not f.retry_plan.active
         assert f.retry_plan.skipped_results == []
+
+
+class TestRetryAuditAndMetastore:
+    def _factory(self, patched, config, rows, **cfg):
+        logging_spark = MagicMock()
+        logging_spark.sql.return_value.collect.return_value = [
+            MagicMock(asDict=MagicMock(return_value=r)) for r in rows
+        ]
+        return ProviderFactory(
+            "replication",
+            config(**cfg),
+            MagicMock(),
+            logging_spark,
+            MagicMock(),
+            LOGGER,
+            "run-2",
+            retry_failed_run_id="run-1",
+        )
+
+    def test_per_catalog_failure_row_is_audited(self, patched, config):
+        f = ProviderFactory(
+            "replication", config(), MagicMock(), MagicMock(), MagicMock(), LOGGER, "r"
+        )
+        f.create_provider = MagicMock(side_effect=RuntimeError("boom"))
+        f._run_catalog_operations([MagicMock(catalog_name="c1")])
+        logged = f.audit_logger.log_results.call_args[0][0]
+        assert [(r.catalog_name, r.object_type, r.status) for r in logged] == [
+            ("c1", None, "failed")
+        ]
+
+    def test_operation_abort_is_audited_as_run_wide_failure(self, patched, config):
+        f = ProviderFactory(
+            "replication", config(), MagicMock(), MagicMock(), MagicMock(), LOGGER, "r"
+        )
+        f._run_catalog_operations = MagicMock(side_effect=RuntimeError("abort"))
+        f.run_operations()
+        rows = [
+            r for call in f.audit_logger.log_results.call_args_list for r in call[0][0]
+        ]
+        assert any(r.status == "failed" and r.catalog_name is None for r in rows)
+
+    def test_metastore_type_not_failed_is_removed_on_retry(self, patched, config):
+        from data_replication.config.models import UCObjectType as U
+
+        f = self._factory(
+            patched, config, [_audit_row()], uc_object_types=[U.STORAGE_CREDENTIAL]
+        )
+        f._replicate_storage_credentials = MagicMock(return_value=[])
+        f._run_catalog_operations = MagicMock()
+
+        f.run_operations()
+
+        f._replicate_storage_credentials.assert_not_called()
+        f._run_catalog_operations.assert_not_called()
+        assert f.config.uc_object_types == []
+
+    def test_only_failed_storage_credentials_are_retried(self, patched, config):
+        rows = [
+            _audit_row(
+                operation_type="uc_replication",
+                catalog_name=None,
+                schema_name=None,
+                object_name="cred1",
+                object_type="storage_credential",
+            )
+        ]
+        cfg = dict(
+            uc_object_types=[UCObjectType.STORAGE_CREDENTIAL],
+            storage_credential_config={
+                "mapping": {
+                    "cred1": "arn:aws:iam::1:role/a",
+                    "cred2": "arn:aws:iam::1:role/b",
+                },
+                "target_credential_type": "aws",
+            },
+        )
+        f = self._factory(patched, config, rows, **cfg)
+        f.source_db_ops = MagicMock()
+        f.source_db_ops.get_storage_credential.side_effect = RuntimeError("nope")
+        f._run_catalog_operations = MagicMock()
+
+        f.run_operations()
+
+        names = [c[0][0] for c in f.source_db_ops.get_storage_credential.call_args_list]
+        assert names == ["cred1"]

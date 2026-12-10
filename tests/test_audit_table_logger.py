@@ -297,3 +297,103 @@ class TestErrorCodeColumn:
             duration_seconds=0.0,
         )
         assert _written_rows(spark)[0][-1] is None
+
+
+class TestErrorCodeFallback:
+    """Audit upgrade must never stop the run: fall back to writing without error_code."""
+
+    def _init(self, spark, logger=None):
+        logger = logger or MagicMock()
+        with patch(
+            "data_replication.audit.audit_logger.get_spark_current_user",
+            return_value="u",
+        ):
+            return AuditLogger(
+                spark, MagicMock(), logger, "r", False, "cat.sch.audit"
+            ), logger
+
+    def _cols(self, *names):
+        t = MagicMock()
+        t.columns = list(names)
+        return t
+
+    def test_alter_denied_warns_and_writes_without_error_code(self):
+        spark = MagicMock()
+        spark.table.return_value = self._cols("run_id", "execution_user")
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("PERMISSION_DENIED: MANAGE required"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is False
+        logger.warning.assert_called()
+        audit.log_results(
+            [_result(status="failed", error_message="[SCHEMA_NOT_FOUND] x")]
+        )
+        row = _written_rows(spark)[0]
+        assert len(row) == 17
+        assert "error_code" not in spark.createDataFrame.call_args[0][1].fieldNames()
+
+    def test_concurrent_upgrade_already_exists_recheck_present(self):
+        spark = MagicMock()
+        spark.table.side_effect = [
+            self._cols("run_id"),  # initial probe: column missing
+            self._cols("run_id", "error_code"),  # after "already exists": present
+        ]
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("Column error_code already exists"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is True
+        audit.log_results([_result(status="failed", error_message="boom")])
+        assert len(_written_rows(spark)[0]) == 18
+        assert spark.createDataFrame.call_args[0][1].fieldNames()[-1] == "error_code"
+
+    def test_concurrent_upgrade_already_exists_still_missing_falls_back(self):
+        spark = MagicMock()
+        spark.table.side_effect = [self._cols("run_id"), self._cols("run_id")]
+        spark.sql.side_effect = lambda sql: (
+            (_ for _ in ()).throw(RuntimeError("already exists"))
+            if sql.startswith("ALTER")
+            else MagicMock()
+        )
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is False
+
+    def test_table_probe_other_error_writes_without_error_code(self):
+        spark = MagicMock()
+        spark.table.side_effect = RuntimeError("PERMISSION_DENIED on audit catalog")
+        audit, logger = self._init(spark)
+        assert audit.write_error_code is False
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]
+        logger.warning.assert_called()
+        audit.log_operation(
+            operation_type="x",
+            catalog_name="c",
+            schema_name="s",
+            object_name="o",
+            object_type="t",
+            status="failed",
+            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            end_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            duration_seconds=0.0,
+        )
+        assert len(_written_rows(spark)[0]) == 17
+
+    def test_missing_table_keeps_error_code(self):
+        spark = MagicMock()
+        spark.table.side_effect = RuntimeError(
+            "[TABLE_OR_VIEW_NOT_FOUND] The table or view `c`.`s`.`audit` cannot be found."
+        )
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is True
+
+    def test_healthy_table_keeps_error_code_without_alter(self):
+        spark = MagicMock()
+        spark.table.return_value = self._cols("run_id", "error_code")
+        audit, _ = self._init(spark)
+        assert audit.write_error_code is True
+        assert not [c for c in spark.sql.call_args_list if c[0][0].startswith("ALTER")]

@@ -213,3 +213,20 @@ class TestRetryFailedOnly:
     def test_run_id_must_be_plain_identifier(self, bad):
         with pytest.raises(ValueError, match="--retry-failed-only"):
             cli_args.validate_args(self._ns("--retry-failed-only", bad))
+
+
+class TestRunIdPattern:
+    @pytest.mark.parametrize("ok", ["nightly.2026-12-10", "run:1", "a_b-c.d:e"])
+    def test_retry_accepts_dot_and_colon(self, ok):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", ok]
+        )
+        cli_args.validate_args(ns)
+
+    @pytest.mark.parametrize("bad", ["run 1", "a'b", "a;b"])
+    def test_retry_rejects_quotes_whitespace_and_separators(self, bad):
+        ns = cli_args.setup_argument_parser().parse_args(
+            ["cfg.yaml", "--retry-failed-only", bad]
+        )
+        with pytest.raises(ValueError, match="--retry-failed-only"):
+            cli_args.validate_args(ns)

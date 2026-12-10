@@ -35,7 +35,7 @@ audit_config:
 | max_attempts | INT | Maximum allowed retry attempts configured |
 | config_details | STRING | JSON serialized configuration details |
 | execution_user | STRING | User executing the operation |
-| error_code | STRING | Stable failure code for failed and skipped_permanent rows (e.g. `TABLE_OR_VIEW_NOT_FOUND`, `PERMISSION_DENIED`, `THROTTLED`, `UNKNOWN`). NULL for successes. Added to existing audit tables automatically on first run. |
+| error_code | STRING | Stable failure code for failed and skipped_permanent rows (e.g. `TABLE_OR_VIEW_NOT_FOUND`, `PERMISSION_DENIED`, `THROTTLED`, `UNKNOWN`). NULL for successes. Added to existing audit tables on first run when the principal may ALTER the table; if the upgrade is not possible, a warning is logged and rows are written without this column. |
 
 ### Execution Log
 Detailed execution log can also be configured to store in json/txt in files

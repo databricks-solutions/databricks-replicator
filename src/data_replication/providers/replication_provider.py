@@ -3517,7 +3517,7 @@ class ReplicationProvider(BaseProvider):
     ) -> bool:
         """True when a retry run should not process this function."""
         return self.retry_plan is not None and not self.retry_plan.includes_object(
-            self.catalog_config.catalog_name, schema_config.schema_name, function_name
+            self._audit_catalog(), schema_config.schema_name, function_name
         )
 
     def _uc_replicate_functions(self, schema_config: SchemaConfig) -> List[RunResult]:

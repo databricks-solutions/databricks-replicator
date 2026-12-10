@@ -7,6 +7,7 @@ including backup, delta share, replication, reconciliation, and UC replication.
 """
 
 import os
+import shlex
 import sys
 import time
 from typing import Optional
@@ -235,22 +236,48 @@ def run_reconciliation(
     return 0
 
 
+# Parsed args that change scope or environment, and the flag that restores each.
+_RETRY_COMMAND_FLAGS = (
+    ("target_catalogs", "-tc"),
+    ("target_schemas", "-ts"),
+    ("target_tables", "-tb"),
+    ("target_volumes", "-tv"),
+    ("schema_table_filter_expression", "-tfe"),
+    ("uc_object_types", "-uc"),
+    ("table_types", "-tt"),
+    ("volume_types", "-vt"),
+    ("concurrency", "-con"),
+    ("logging_level", "-ll"),
+    ("source_host", "--source-host"),
+    ("target_host", "--target-host"),
+    ("volume_max_concurrent_copies", "--volume-max-concurrent-copies"),
+    ("volume_delete_and_reload", "--volume-delete-and-reload"),
+    ("volume_folder_path", "--volume-folder-path"),
+    ("volume_delete_checkpoint", "--volume-delete-checkpoint"),
+    ("volume_autoloader_options", "--volume-autoloader-options"),
+    ("volume_streaming_timeout_secs", "--volume-streaming-timeout-secs"),
+    ("environment", "--environment"),
+    ("env_path", "--env-path"),
+    ("profile", "--profile"),
+)
+
+
 def build_retry_command(args, config_path, run_id: str) -> str:
-    """Command line that retries the failed objects of ``run_id``."""
+    """Command line that retries the failed objects of ``run_id`` with the same scope."""
     parts = [
         "data-replicator",
-        str(config_path),
+        shlex.quote(str(config_path)),
         "-o",
-        getattr(args, "operation", "all"),
+        shlex.quote(str(getattr(args, "operation", "all"))),
         "--retry-failed-only",
-        run_id,
+        shlex.quote(run_id),
     ]
-    if getattr(args, "environment", None):
-        parts += ["--environment", args.environment]
-    if getattr(args, "env_path", None):
-        parts += ["--env-path", args.env_path]
-    if getattr(args, "profile", None):
-        parts += ["--profile", args.profile]
+    if getattr(args, "include_permanent", False):
+        parts.append("--include-permanent")
+    for attr, flag in _RETRY_COMMAND_FLAGS:
+        value = getattr(args, attr, None)
+        if value is not None and value != "":
+            parts += [flag, shlex.quote(str(value))]
     return " ".join(parts)
 
 
