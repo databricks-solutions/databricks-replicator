@@ -8,7 +8,7 @@ for the data replication system.
 import argparse
 import json
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from data_replication.config.models import TableType, UCObjectType, VolumeType
 
@@ -388,10 +388,16 @@ def setup_argument_parser():
     return parser
 
 
-def parse_and_validate_args():
-    """Parse and validate command line arguments."""
+def parse_and_validate_args(argv: Optional[List[str]] = None):
+    """Parse and validate command line arguments.
+
+    Args:
+        argv: Argument list without the program name. ``None`` (the default)
+            reads ``sys.argv[1:]``, which is what the CLI relies on. Programmatic
+            callers (notebooks, ``data_replication.run``) pass an explicit list.
+    """
     parser = setup_argument_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Validate arguments
     validate_args(args)

@@ -187,3 +187,37 @@ class TestArgumentParser:
         parser = cli_args.setup_argument_parser()
         with pytest.raises(SystemExit):
             parser.parse_args(["cfg.yaml", "--volume-delete-and-reload", "maybe"])
+
+
+# ---------- programmatic argv (no sys.argv) ----------
+
+
+def test_parse_and_validate_args_uses_given_argv_not_sys_argv(tmp_path):
+    import sys
+    from unittest.mock import patch
+
+    from data_replication.config.models import UCObjectType
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("version: '1.0'\n")
+    argv = [str(cfg), "-o", "replication", "-uc", "table"]
+    with patch.object(sys, "argv", ["notebook-kernel", "ignored.yaml"]):
+        before = list(sys.argv)
+        args, ops, uc, _tt, _vt, path = cli_args.parse_and_validate_args(argv)
+        assert sys.argv == before
+    assert args.config_file == str(cfg)
+    assert ops == ["replication"]
+    assert uc == [UCObjectType.TABLE]
+    assert str(path) == str(cfg)
+
+
+def test_parse_and_validate_args_none_reads_sys_argv(tmp_path):
+    import sys
+    from unittest.mock import patch
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("version: '1.0'\n")
+    with patch.object(sys, "argv", ["data-replicator", str(cfg)]):
+        args, ops, *_ = cli_args.parse_and_validate_args()
+    assert args.config_file == str(cfg)
+    assert ops == ["all"]
