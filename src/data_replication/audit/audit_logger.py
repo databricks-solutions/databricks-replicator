@@ -100,6 +100,9 @@ class AuditLogger:
                 "Expected format: catalog.schema.table"
             )
 
+        # Upgrade audit tables created before the error_code column existed.
+        self._ensure_error_code_column()
+
         create_table_sql = f"""
         CREATE TABLE IF NOT EXISTS {self.audit_table} (
             run_id STRING,
@@ -118,11 +121,30 @@ class AuditLogger:
             attempt_number INT,
             max_attempts INT,
             config_details STRING,
-            execution_user STRING
+            execution_user STRING,
+            error_code STRING
         ) USING DELTA
         """
         self.logger.debug(f"Creating audit table with SQL: {create_table_sql}")
         self.spark.sql(create_table_sql)
+
+    def _ensure_error_code_column(self) -> None:
+        """Add the error_code column to an existing audit table that lacks it.
+
+        A missing table is left to CREATE TABLE IF NOT EXISTS, which includes the
+        column. Column order matches the write schema (error_code last).
+        """
+        try:
+            existing = {c.lower() for c in self.spark.table(self.audit_table).columns}
+        except Exception:
+            return
+        if "error_code" not in existing:
+            self.logger.info(
+                f"Adding error_code column to audit table {self.audit_table}"
+            )
+            self.spark.sql(
+                f"ALTER TABLE {self.audit_table} ADD COLUMNS (error_code STRING)"
+            )
 
     def log_results(self, results: List[RunResult]) -> None:
         """
@@ -168,6 +190,7 @@ class AuditLogger:
                     getattr(result, "max_attempts", 1),
                     self.config_details_json,
                     self.execution_user,
+                    result.error_code,
                 )
                 audit_data.append(audit_record)
 
@@ -203,6 +226,7 @@ class AuditLogger:
                 StructField("max_attempts", IntegerType(), True),
                 StructField("config_details", StringType(), True),
                 StructField("execution_user", StringType(), True),
+                StructField("error_code", StringType(), True),
             ]
         )
 
@@ -271,6 +295,7 @@ class AuditLogger:
                 max_attempts,
                 self.config_details_json,
                 self.execution_user,
+                None,  # error_code: summary rows carry no per-object failure code
             )
         ]
 
@@ -294,6 +319,7 @@ class AuditLogger:
                 StructField("max_attempts", IntegerType(), True),
                 StructField("config_details", StringType(), True),
                 StructField("execution_user", StringType(), True),
+                StructField("error_code", StringType(), True),
             ]
         )
 

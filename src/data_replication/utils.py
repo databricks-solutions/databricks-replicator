@@ -17,6 +17,8 @@ from databricks.sdk import WorkspaceClient
 from pydantic import BaseModel
 from tenacity import RetryError, retry, stop_after_attempt, wait_exponential
 
+from data_replication.error_classification import is_permanent_exception
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -193,6 +195,15 @@ def retry_with_logging(retry_config, logger=None):
                             f"{func.__name__} failed on attempt "
                             f"{attempt}/{max_attempts}: {str(e)}"
                         )
+
+                    if is_permanent_exception(e):
+                        # Retrying cannot fix a permanent error (missing object,
+                        # permission denied, unsupported type).
+                        if logger and hasattr(logger, "info"):
+                            logger.info(
+                                f"{func.__name__} failed with a permanent error; not retrying"
+                            )
+                        break
 
                     if attempt < max_attempts:
                         if logger and hasattr(logger, "debug"):

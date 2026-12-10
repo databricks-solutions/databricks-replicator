@@ -358,3 +358,41 @@ class TestRetryWithLogging:
         assert isinstance(err, RuntimeError)
         assert attempt == 2
         assert total == 2
+
+
+class TestRetryWithLoggingPermanent:
+    def _cfg(self, max_attempts=3):
+        cfg = MagicMock()
+        cfg.max_attempts = max_attempts
+        cfg.retry_delay_seconds = 0
+        return cfg
+
+    def test_permanent_error_is_not_retried(self):
+        calls = {"n": 0}
+
+        @utils.retry_with_logging(self._cfg())
+        def op():
+            calls["n"] += 1
+            raise RuntimeError(
+                "[TABLE_OR_VIEW_NOT_FOUND] The table `c`.`s`.`t` cannot be found."
+            )
+
+        with patch.object(utils.time, "sleep") as sleep:
+            result, err, attempt, total = op()
+        assert result is False
+        assert "TABLE_OR_VIEW_NOT_FOUND" in str(err)
+        assert calls["n"] == 1
+        assert total == 3
+        sleep.assert_not_called()
+
+    def test_transient_error_is_still_retried(self):
+        calls = {"n": 0}
+
+        @utils.retry_with_logging(self._cfg(max_attempts=2))
+        def op():
+            calls["n"] += 1
+            raise RuntimeError("TOO_MANY_REQUESTS")
+
+        with patch.object(utils.time, "sleep"):
+            op()
+        assert calls["n"] == 2

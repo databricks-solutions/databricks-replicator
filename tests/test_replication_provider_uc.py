@@ -126,11 +126,12 @@ class TestUcReplicateDdl:
         p = _uc_provider()
         p.db_ops.get_table_type.return_value = "MANAGED"
         p.source_dbops.show_create_table_ddl.return_value = "CREATE TABLE x (a INT)"
-        p.target_spark.sql.side_effect = RuntimeError("PERMISSION_DENIED")
+        p.target_spark.sql.side_effect = RuntimeError("TOO_MANY_REQUESTS")
         [r] = p._uc_replicate_ddl("s", table_config(max_attempts=2))
         assert r.status == "failed"
         assert p.target_spark.sql.call_count == 2
-        assert "PERMISSION_DENIED" in r.error_message
+        assert r.error_code == "THROTTLED"
+        assert "TOO_MANY_REQUESTS" in r.error_message
         assert (
             r.details["step1_query"]
             == "CREATE TABLE IF NOT EXISTS `tgt`.`s`.`t` (a INT)"
